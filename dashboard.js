@@ -89,10 +89,17 @@ function resultCell(entry) {
     const enforcement = ge
       ? ` <span class="rating-badge rating-badge-flag rating-mid" title="${escapeHtml((ge.unresolvedRules || []).map(u => u.rule).join(' | '))}">⬇ guidance (was ${ge.originalRating})</span>`
       : '';
+    // "Insufficient Evidence" means the numeric rating isn't a meaningful
+    // score — same rationale as content.js's badge and popup.js's hero.
+    // Show only the verdict text here instead of a fake-looking "N/10".
+    const isInsufficient = entry.verdict === 'Insufficient Evidence';
+    const ratingBadge = isInsufficient
+      ? ''
+      : `<span class="rating-badge ${ratingClass(entry.rating)}">${entry.rating}/10</span> `;
     // Wrapped in a flex container so long combinations (rating + verdict +
     // flag + enforcement badges) wrap as whole chunks onto new lines rather
     // than the browser breaking mid-word/mid-badge in a narrow column.
-    return `<span class="result-cell-inner"><span class="rating-badge ${ratingClass(entry.rating)}">${entry.rating}/10</span> <span class="muted result-verdict">${escapeHtml(entry.verdict || '')}</span>${flag}${enforcement}</span>`;
+    return `<span class="result-cell-inner">${ratingBadge}<span class="muted result-verdict">${escapeHtml(entry.verdict || '')}</span>${flag}${enforcement}</span>`;
   }
   if (isLegacyVibesEntry(entry)) {
     return `<span class="muted">Vibes${entry.mode ? ' · ' + escapeHtml(entry.mode) : ''} (legacy)</span>`;

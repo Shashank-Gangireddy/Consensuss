@@ -1984,7 +1984,30 @@ async function analyzeClaim(title, comments, meta = {}) {
   if (guidanceApplied.length) await bumpGuidanceUsage(guidanceApplied.map(g => g.id));
 
   const result = outcome.result;
-  result.rating = Math.max(1, Math.min(10, Math.round(Number(result.rating) || 5)));
+  // Do NOT silently default a missing/non-numeric rating to a fake
+  // "neutral" 5 — that produces a plausible-looking but entirely made-up
+  // score (e.g. a real incident where the model returned no usable rating
+  // and the UI still showed "5/10" as if it meant something). Treat a
+  // malformed rating field as a failed analysis instead, same as a
+  // malformed JSON response — the caller already surfaces thrown errors
+  // as an explicit "Rating failed" state rather than a fabricated result.
+  //
+  // Explicitly reject null/undefined/empty/non-numeric-type BEFORE the
+  // Number() coercion, not just after: Number(null) is 0 and Number('')
+  // is also 0 — both perfectly "finite" — so a bare Number.isFinite()
+  // check alone would silently accept an explicit `"rating": null` (a
+  // real shape a model can return) as a genuine rating of 0/1 instead of
+  // recognizing it as missing. Numeric strings ("7") are still accepted,
+  // matching the schema's documented "integer 1-10" contract loosely
+  // enough to tolerate a model that quotes the number.
+  const rawRating = result.rating;
+  const ratingLooksNumeric =
+    (typeof rawRating === 'number' || (typeof rawRating === 'string' && rawRating.trim() !== ''));
+  const numericRating = ratingLooksNumeric ? Number(rawRating) : NaN;
+  if (!Number.isFinite(numericRating)) {
+    throw new Error(`Model response is missing a valid numeric rating (got ${JSON.stringify(rawRating)}). Refusing to substitute a default score.`);
+  }
+  result.rating = Math.max(1, Math.min(10, Math.round(numericRating)));
   result.verdict = result.verdict || 'Insufficient Evidence';
   result.summary = result.summary || '';
   result.supporting_points = Array.isArray(result.supporting_points) ? result.supporting_points : [];

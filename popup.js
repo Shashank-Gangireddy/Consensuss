@@ -110,8 +110,15 @@ function renderConsensusResult(state) {
     $('cacheLine').classList.add('hidden');
   }
 
-  $('ratingNum').textContent = `${r.rating}`;
-  const ratingState = r.rating >= 7 ? 'state-good' : r.rating >= 4 ? 'state-mid' : 'state-bad';
+  // "Insufficient Evidence" means the numeric rating is not a meaningful
+  // score (same rationale as content.js's badge — see that file for the
+  // full explanation) — hide the "N/10" numeral entirely rather than
+  // showing a number next to "Insufficient Evidence" that looks like a
+  // real score.
+  const isInsufficient = r.verdict === 'Insufficient Evidence';
+  $('ratingHero').querySelector('.rating-num-group').classList.toggle('hidden', isInsufficient);
+  $('ratingNum').textContent = isInsufficient ? '' : `${r.rating}`;
+  const ratingState = isInsufficient ? 'state-mid' : r.rating >= 7 ? 'state-good' : r.rating >= 4 ? 'state-mid' : 'state-bad';
   $('ratingHero').classList.remove('state-good', 'state-mid', 'state-bad');
   $('ratingHero').classList.add(ratingState);
   $('verdict').textContent = r.verdict;

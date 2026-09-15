@@ -4,6 +4,42 @@ All notable changes to the Consensus extension are logged here. Bump the
 version in `manifest.json` alongside every entry — the Chrome Web Store
 rejects a re-upload with an unchanged version number.
 
+## [3.9.1] - 2026-09-15
+- **Fixed cross-video race condition**: comments/results from one video
+  could leak into another when an async scrape or analysis was still in
+  flight (e.g. mid-fetch/mid-LLM-call) at the moment the user navigated to
+  a different video, re-analyzed after a page refresh, or fired a second
+  trigger (badge click + popup/dashboard) for the same video. Fixed with a
+  monotonic `stateGeneration` counter: every async mutator captures its
+  generation up front and checks it (`assertFresh`/`isStale`) before every
+  write and at every fetch-loop iteration, throwing `StaleAbortError` to
+  abandon a stale run cleanly instead of contaminating the active video's
+  state. Also added the same single-flight guard (already present on the
+  on-page badge click) to the `SCRAPE_COMMENTS`/`ANALYZE`/`REDO_WITH_NOTE`
+  message handlers driven by the popup/dashboard.
+- **Fixed fake 5/10 rating**: a missing/non-numeric model rating used to
+  silently default to `Math.round(Number(x) || 5)` — a fabricated score
+  indistinguishable from a real one. Now throws instead of faking a
+  result; the UI no longer shows a numeric rating next to an
+  "Insufficient Evidence" verdict.
+- **Fixed badge flicker**: the badge re-mount `MutationObserver` watched
+  `document.body` with `subtree:true` and recreated the badge once per
+  mutation record with no debouncing, causing a rapid remove/reinsert
+  cycle on YouTube re-render bursts. Now scoped to the title anchor's
+  parent, reacts synchronously (a prior debounce attempt via
+  `setTimeout(fn, 0)` was backwards — it guaranteed a rendered frame with
+  the badge missing on every repair cycle), and `updateBadge()` skips
+  className/textContent/title writes when the value hasn't changed.
+- **Badge text trimmed** to `score/10 — verdict` only (or the lean label
+  on the vibes path, or `Insufficient Evidence` alone); video format,
+  rating dimension, evidence volume, and cached-ness moved to the badge's
+  hover tooltip. Popup/dashboard detail views are unchanged.
+- 30 new regression tests added across
+  `test/regression/{race-condition-video-switch,badge-flicker-fix,
+  badge-text-reduction,fabricated-rating-fix}.test.js` plus a new jsdom
+  harness (`test/helpers/load-content.js`) that loads `content.js` for
+  deterministic async-race testing. Full suite: 81/81 passing.
+
 ## [3.9.0] - 2026-09-14
 - **Minimalist UI redesign across all three extension surfaces**
   (popup, dashboard, settings), replacing the dark mint/amber/red

@@ -244,3 +244,100 @@ test('race: GET_CACHED_ANALYSIS resolving after navigating away and back to the 
   assert.notEqual(stateResp.state.result?.summary, 'STALE_CACHE_HIT', 'a cache lookup issued on the FIRST visit must not apply itself to the SECOND visit\'s fresh state, even though the videoId matches');
   await h.close();
 });
+
+test('refresh+reanalyze+switch: re-analyzing a video after a page refresh (long scrape+LLM chain from empty comments), then switching away mid-flight, must not let the stale re-analysis clobber the new video', async () => {
+  // User-reported path, distinct from the ones above: "Analyse video A,
+  // post analysis refresh the page to see if the cached fills the card on
+  // the already analysed video. Navigate to video B, analyse."
+  //
+  // Why a page refresh matters here even though it doesn't create a new
+  // failure MECHANISM (it's still the same cross-video generation race the
+  // other tests in this file cover): a refresh tears down and reloads
+  // content.js from scratch. The popup card rehydrates its displayed score
+  // from the chrome.storage.local cache, but the fresh content.js instance's
+  // own in-memory `state.comments` starts empty again — there is no live
+  // comment set carried across the reload. So clicking Analyze again on the
+  // "already analyzed" video does NOT short-circuit on `state.comments.length`
+  // the way it would on a same-session re-click; it kicks off a brand-new
+  // scrape (2 fetches) + LLM (1 call) chain from zero. That's enough async
+  // distance for the stale chain to still be in flight well after the user
+  // has navigated to and finished analyzing a second video — a materially
+  // wider window than a same-session re-click of an already-comments-loaded
+  // video.
+  //
+  // This jsdom harness's loadContent() already produces exactly that
+  // post-refresh shape (a fresh instance, correct videoId, empty
+  // state.comments) on every call, so no separate "pre-refresh" instance is
+  // needed to model it faithfully — the harness IS the post-refresh state.
+  const videoA = vid('rfA1');
+  const videoB = vid('rfB1');
+  const h = await loadContent({ videoId: videoA, title: 'Video A Title' });
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
+
+  // Re-analyzing A post-refresh: comments are empty, so this is the full
+  // scrape+analyze chain, not a short-circuited LLM-only call.
+  const analyzeA = h.sendRuntimeMessage({ type: 'ANALYZE' });
+  await h.tick(20);
+  assert.equal(h.pendingFetches.length, 1, 'A\'s re-analysis must have its top-pool fetch in flight');
+
+  // User navigates away to video B WHILE A's re-analysis fetch is pending.
+  h.navigateTo(videoB, 'Video B Title');
+  await h.tick(10);
+
+  // User immediately analyzes B. B's chain issues its own fetches on top of
+  // A's still-unresolved one; since A's fetch was queued first, B's are
+  // always the most-recently-pushed entries in the shared queue, so
+  // resolving from the END of the queue targets B's calls without ever
+  // touching A's stale one.
+  const analyzeB = h.sendRuntimeMessage({ type: 'ANALYZE' });
+  await h.tick(20);
+  assert.ok(h.pendingFetches.length >= 2, 'B\'s own top-pool fetch must now also be in flight alongside A\'s stale one');
+
+  const resolveNewestQueued = (body) => {
+    const f = h.pendingFetches.pop();
+    f.resolve({ ok: true, status: 200, json: async () => body });
+  };
+
+  // Drive B's scrape (top pool, then newest pool) to completion first,
+  // entirely independently of A's still-pending fetch sitting at the front
+  // of the queue.
+  resolveNewestQueued(h.makeCommentsPage(4, 'REAL_B'));
+  await h.tick(15);
+  if (h.pendingFetches.length >= 2) resolveNewestQueued(h.makeCommentsPage(3, 'REAL_B'));
+  await h.tick(15);
+
+  assert.equal(h.countPending('ANALYZE_CLAIM'), 1, 'B\'s LLM call must be in flight');
+  h.resolveMessage('ANALYZE_CLAIM', { ok: true, result: { rating: 7, verdict: 'Mostly Accurate', summary: 'REAL_B_RESULT' } });
+  const analyzeBResult = await analyzeB;
+  assert.equal(analyzeBResult.ok, true, 'B\'s own analysis must complete successfully');
+
+  await h.tick(10);
+  let stateResp = await h.sendRuntimeMessage({ type: 'GET_STATE' });
+  assert.equal(stateResp.state.videoId, videoB);
+  assert.equal(stateResp.state.result?.summary, 'REAL_B_RESULT', 'B\'s real result must be showing before A\'s stale chain is even allowed to resolve');
+
+  // NOW let A's original, long-abandoned re-analysis fetch resolve, well
+  // after B has already finished and rendered.
+  assert.equal(h.pendingFetches.length, 1, 'only A\'s original stale fetch should remain');
+  h.resolveFetch(h.makeCommentsPage(5, 'STALE_A_REANALYZE_CLOBBERS_B'));
+  await h.tick(15);
+  // The generation guard must abort A before it can even issue its second
+  // (newest-pool) fetch or reach the LLM call — drain it if it somehow did,
+  // so the test can't hang.
+  if (h.pendingFetches.length) h.resolveFetch(h.makeCommentsPage(5, 'STALE_A_REANALYZE_CLOBBERS_B_2'));
+  await h.tick(10);
+  if (h.countPending('ANALYZE_CLAIM')) {
+    h.resolveMessage('ANALYZE_CLAIM', { ok: true, result: { rating: 1, verdict: 'Debunked', summary: 'STALE_A_REANALYZE_CLOBBERS_B' } });
+  }
+
+  const analyzeAResult = await analyzeA;
+  assert.equal(analyzeAResult.ok, false, 'the abandoned post-refresh re-analysis of A must report ok:false, not silently succeed');
+
+  await h.tick(15);
+  stateResp = await h.sendRuntimeMessage({ type: 'GET_STATE' });
+  assert.equal(stateResp.state.videoId, videoB, 'B must still be the live video');
+  assert.equal(stateResp.state.result?.summary, 'REAL_B_RESULT', 'A\'s stale post-refresh re-analysis, resolving last, must not clobber B\'s already-rendered real result');
+  const contaminated = (stateResp.state.comments || []).some((c) => /STALE_A/.test(c.text));
+  assert.equal(contaminated, false, 'no comment from A\'s stale post-refresh chain may appear in B\'s state');
+  await h.close();
+});

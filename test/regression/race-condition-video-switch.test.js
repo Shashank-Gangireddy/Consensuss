@@ -183,6 +183,39 @@ test('sanity: a scrape that completes BEFORE any navigation succeeds normally an
   await h.close();
 });
 
+test('single-flight: a second trigger (e.g. popup ANALYZE) arriving while a scrape/analysis for the SAME video is already in flight is rejected, not run concurrently', async () => {
+  // This is a DIFFERENT race than the cross-video one above: same video,
+  // same stateGeneration — two independent message handlers
+  // (SCRAPE_COMMENTS/ANALYZE/REDO_WITH_NOTE) could each pass the
+  // generation check and both start mutating `state` at once if nothing
+  // else gated them. Regression coverage for that gap: content.js's
+  // onBadgeClick() already checked state.status before this fix, but the
+  // ANALYZE/SCRAPE_COMMENTS/REDO_WITH_NOTE message handlers (driven by
+  // the popup and dashboard) did not.
+  const videoA = vid('sf1');
+  const h = await loadContent({ videoId: videoA, title: 'Single Flight Test' });
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
+
+  const first = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
+  await h.tick(20);
+  assert.equal(h.pendingFetches.length, 1, 'the first trigger\'s fetch must be in flight');
+
+  // A second, independent trigger arrives for the SAME video/generation
+  // while the first is still running.
+  const second = await h.sendRuntimeMessage({ type: 'ANALYZE' });
+  assert.equal(second.ok, false, 'a concurrent second trigger for the same in-flight video must be rejected');
+  assert.match(second.error, /already in progress/i);
+
+  // The FIRST trigger must still complete normally and unaffected.
+  h.resolveFetch(h.makeCommentsPage(3, 'A'));
+  await h.tick(10);
+  h.resolveFetch(h.makeCommentsPage(3, 'B'));
+  const firstResult = await first;
+  assert.equal(firstResult.ok, true, 'the original in-flight trigger must complete successfully despite the rejected concurrent second trigger');
+  assert.equal(firstResult.state.comments.length, 6);
+  await h.close();
+});
+
 test('race: GET_CACHED_ANALYSIS resolving after navigating away and back to the same video id must not apply a stale cache hit', async () => {
   // Mirrors tryLoadFromCache()'s own in-code rationale: videoId equality
   // alone is not enough once state can be reset-then-revisited with the

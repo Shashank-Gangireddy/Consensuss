@@ -656,6 +656,16 @@
     assertFresh(gen);
     state.status = 'scraping';
     state.comments = [];
+    // Reset here too (not just in resetState()) — badgeProgressText is a
+    // module-level variable OUTSIDE `state` (see its own declaration
+    // comment), so it isn't cleared by state = freshState(). Without this,
+    // a stale "Reading comments… (137)" string from an abandoned scrape of
+    // a PREVIOUS video could still be showing when a fresh scrape for the
+    // CURRENT video starts, until/unless the DOM-scroll fallback path
+    // happens to overwrite it — the API path (the common case) never
+    // touches badgeProgressText at all, so it could otherwise persist for
+    // the entire scrape.
+    badgeProgressText = '';
     updateBadge();
 
     // Grab page context once and reuse it for both free metadata (category/
@@ -887,15 +897,27 @@
       className += ' ycr-loading';
       textContent = 'Rating claim…';
     } else if (state.status === 'done' && state.result && state.result.path === 'vibes') {
+      // Vibes path has no numeric score to show (see analyzeVibes) — its
+      // "outcome" IS the lean/strength read (or authenticity verdict),
+      // which vibesBadgeText() already renders as a short label. Extra
+      // detail (cached-ness) moves to the tooltip instead of the visible
+      // text, same treatment as the consensus path below.
       className += ' ' + vibesClass(state.result);
-      const cacheTag = state.fromCache ? ' · cached' : '';
-      textContent = `${vibesBadgeText(state.result)}${cacheTag}`;
+      textContent = vibesBadgeText(state.result);
       title = state.fromCache ? 'Cached result — click to re-analyze' : 'Click to re-analyze';
     } else if (state.status === 'done' && state.result) {
+      // Badge text is intentionally minimal: score + outcome ONLY
+      // ("7/10 — Mostly Confirmed"). Everything else this result carries
+      // (video_format, rating_dimension, evidence_volume, cached-ness)
+      // is still available — just moved to the badge's title tooltip
+      // (hover) instead of crowding the on-page text next to the video
+      // title. Full detail always remains one click away in the popup.
       const fmt = state.result.video_format ? ` [${state.result.video_format}]` : '';
       const dim = state.result.rating_dimension ? ` (${state.result.rating_dimension})` : '';
       const vol = state.result.evidence_volume ? ` · ${state.result.evidence_volume} evidence` : '';
       const cacheTag = state.fromCache ? ' · cached' : '';
+      const tooltipDetail = `${dim}${fmt}${vol}${cacheTag}`.trim();
+      const clickHint = state.fromCache ? 'Cached result — click to re-analyze' : 'Click to re-analyze';
       // "Insufficient Evidence" means the numeric rating is not a
       // meaningful score (it's whatever the model happened to return, or
       // a code-forced floor) — showing "5/10 — Insufficient Evidence"
@@ -906,12 +928,12 @@
       const isInsufficient = state.result.verdict === 'Insufficient Evidence';
       if (isInsufficient) {
         className += ' ycr-idle';
-        textContent = `Insufficient Evidence${fmt}${vol}${cacheTag}`;
+        textContent = 'Insufficient Evidence';
       } else {
         className += ' ' + ratingClass(state.result.rating);
-        textContent = `${state.result.rating}/10${dim} — ${state.result.verdict}${fmt}${vol}${cacheTag}`;
+        textContent = `${state.result.rating}/10 — ${state.result.verdict}`;
       }
-      title = state.fromCache ? 'Cached result — click to re-analyze' : 'Click to re-analyze';
+      title = tooltipDetail ? `${tooltipDetail} — ${clickHint}` : clickHint;
     } else if (state.status === 'error') {
       className += ' ycr-bad';
       textContent = `Rating failed — click for details`;
@@ -1067,8 +1089,7 @@
   // ---------------------------------------------------------------------
   // Badge re-mount observer — catches YouTube rebuilding the title/
   // metadata DOM without a full SPA navigation (Polymer/Lit template
-  // updates as reactive fields like view count change). Two changes here
-  // fix a real flicker bug:
+  // updates as reactive fields like view count/subscriber count change).
   //
   //   1. SCOPE: observing `document.body` with `subtree: true` means this
   //      callback re-runs on essentially every DOM change anywhere on the
@@ -1077,22 +1098,24 @@
   //      area the badge lives in. Scope to the narrowest stable ancestor
   //      that actually contains the title (falling back to document.body
   //      only until that container exists, e.g. on first paint).
-  //   2. DEBOUNCE: a single YouTube re-render can fire dozens of
-  //      MutationRecords in one burst. Without debouncing, each one
-  //      independently re-checks and (if the badge got torn out along
-  //      with the rest of that subtree) recreates the badge — a rapid
-  //      remove/reinsert cycle is what actually reads as "flickering",
-  //      distinct from the wasted-write issue updateBadge() itself now
-  //      also guards against (see the diffed-write comment there).
-  //      Coalescing all mutations arriving in the same tick into a
-  //      single deferred check (setTimeout 0, run after the current
-  //      synchronous DOM-mutation burst drains) means at most one
-  //      recreation per burst, which reads as a single clean
-  //      re-appearance instead of a flicker. A plain macrotask defer is
-  //      used here rather than requestAnimationFrame — this is a content
-  //      script with no rendering of its own to synchronize with, so
-  //      there's no benefit to paint-aligned timing, and a macrotask is
-  //      simpler to reason about.
+  //   2. NO ARTIFICIAL DELAY — this is the fix for a real regression: an
+  //      earlier version of this observer deferred its repair check via
+  //      `setTimeout(fn, 0)` to "coalesce a mutation burst into one
+  //      recreation". That reasoning was wrong in a way that made the
+  //      flicker WORSE, not better: setTimeout is a macrotask, which runs
+  //      AFTER the browser's next paint — so every single repair cycle
+  //      guaranteed at least one rendered frame showing the badge
+  //      missing, i.e. a visible flash, every time YouTube tore it out.
+  //      MutationObserver callbacks are themselves scheduled as a
+  //      microtask and the browser already coalesces every mutation from
+  //      one synchronous block of work into a SINGLE callback invocation
+  //      (one call, many MutationRecords) — so reacting synchronously
+  //      right here, with no defer wrapper at all, repairs the DOM before
+  //      anything is ever painted with the badge missing, and still gets
+  //      the "one recreation per burst" behavior for free from the
+  //      platform's own batching. The check itself is cheap
+  //      (getElementById + a conditional insert), so there's no
+  //      performance reason to defer it either.
   // ---------------------------------------------------------------------
   function findObserverScope() {
     const anchor = findTitleAnchor();
@@ -1106,26 +1129,24 @@
     return document.body; // fallback before the title area exists yet
   }
 
-  let observerDebounceHandle = null;
-  const mo = new MutationObserver(() => {
-    if (observerDebounceHandle !== null) return; // already coalescing this burst
-    observerDebounceHandle = setTimeout(() => {
-      observerDebounceHandle = null;
-      if (isWatchPage() && !document.getElementById('ycr-badge')) {
-        updateBadge();
-      }
-      // Re-scope if the title area appeared/moved since we last attached
-      // (e.g. we started on document.body before the metadata container
-      // existed, or YouTube swapped in a whole new container node).
-      const desiredScope = findObserverScope();
-      if (desiredScope !== currentObserverScope) {
-        currentObserverScope = desiredScope;
-        mo.disconnect();
-        mo.observe(currentObserverScope, { childList: true, subtree: true });
-      }
-    });
-  });
   let currentObserverScope = findObserverScope();
+  const mo = new MutationObserver(() => {
+    if (isWatchPage() && !document.getElementById('ycr-badge')) {
+      updateBadge();
+    }
+    // Re-scope if the title area appeared/moved since we last attached
+    // (e.g. we started on document.body before the metadata container
+    // existed, or YouTube swapped in a whole new container node — in
+    // which case our old observed node may now be a detached orphan that
+    // will never fire again, so this re-check must happen on every
+    // invocation, not just once).
+    const desiredScope = findObserverScope();
+    if (desiredScope !== currentObserverScope) {
+      currentObserverScope = desiredScope;
+      mo.disconnect();
+      mo.observe(currentObserverScope, { childList: true, subtree: true });
+    }
+  });
   mo.observe(currentObserverScope, { childList: true, subtree: true });
 
   checkForNavigation();
@@ -1149,6 +1170,19 @@
       return;
     }
     if (msg.type === 'SCRAPE_COMMENTS') {
+      // Single-flight guard: without this, a rapid double-trigger (e.g.
+      // the on-page badge click AND the popup's own Analyze/Scrape
+      // action landing close together for the SAME video/generation)
+      // would both pass the generation check below — same gen, no
+      // navigation happened — and interleave two independent
+      // scrapeComments() runs writing into the same state object at the
+      // same time. The stateGeneration guard only protects against
+      // cross-VIDEO contamination; this protects against concurrent
+      // same-video runs. Mirrors the check onBadgeClick() already applies.
+      if (state.status === 'scraping' || state.status === 'analyzing') {
+        sendResponse({ ok: false, error: 'An analysis is already in progress for this video.' });
+        return true;
+      }
       const gen = stateGeneration;
       scrapeComments(msg.target || DEFAULT_FETCH_TARGET, gen).then(() => {
         sendResponse({ ok: true, state });
@@ -1162,6 +1196,17 @@
       return true;
     }
     if (msg.type === 'ANALYZE') {
+      // Same single-flight guard as SCRAPE_COMMENTS above — see that
+      // comment. This is the specific gap a naive fix could miss: the
+      // on-page badge's onBadgeClick() already had this check, but this
+      // message handler (what the POPUP's Analyze button drives) did
+      // not, so a badge click and a popup click landing close together
+      // for the same video could still race each other even after the
+      // cross-video generation guard was added.
+      if (state.status === 'scraping' || state.status === 'analyzing') {
+        sendResponse({ ok: false, error: 'An analysis is already in progress for this video.' });
+        return true;
+      }
       const gen = stateGeneration;
       (async () => {
         try {
@@ -1184,6 +1229,17 @@
       // from a prior visit isn't good enough — the whole point is a genuine
       // redo) and passes the note through as an explicit correction the
       // model must address, plus a link back to the entry being corrected.
+      //
+      // Same single-flight guard as SCRAPE_COMMENTS/ANALYZE above. A redo
+      // is dispatched from the dashboard (a different extension page/tab
+      // context than the video tab), so it's easy for it to land while an
+      // ordinary analysis triggered from the badge/popup on the video tab
+      // itself is still running — without this check both would scrape
+      // and analyze concurrently into the same state object.
+      if (state.status === 'scraping' || state.status === 'analyzing') {
+        sendResponse({ ok: false, error: 'An analysis is already in progress for this video — please wait for it to finish before redoing.' });
+        return true;
+      }
       const gen = stateGeneration;
       (async () => {
         try {

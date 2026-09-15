@@ -103,9 +103,19 @@ test('flicker-fix: the badge re-mount observer is scoped to the title anchor\'s 
   assert.match(scopeFnMatch[0], /findTitleAnchor\(\)/, 'the observer scope must be derived from the title anchor, not a fixed document.body target');
 });
 
-test('flicker-fix: the observer callback is debounced (coalesces a synchronous mutation burst into one deferred check)', () => {
+test('flicker-fix: the observer callback repairs the badge SYNCHRONOUSLY (no macrotask defer that would let a frame paint with the badge missing)', () => {
   const src = readSource('content.js');
   const observerBlock = src.match(/const mo = new MutationObserver\(\(\) => \{[\s\S]*?\n  \}\);/);
   assert.ok(observerBlock, 'the badge re-mount MutationObserver must exist');
-  assert.match(observerBlock[0], /observerDebounceHandle/, 'the observer callback must track an in-flight debounce handle and skip re-scheduling while one is pending');
+  // The earlier fix attempt wrapped the repair check in setTimeout(fn, 0)
+  // to "debounce" it — that was a regression, not a fix: setTimeout is a
+  // macrotask, which runs AFTER the next paint, so it guaranteed at least
+  // one rendered frame with the badge missing on every repair cycle (a
+  // visible flash). The MutationObserver callback itself is already
+  // coalesced by the browser (one callback per synchronous mutation
+  // burst, regardless of how many MutationRecords it contains), so
+  // reacting synchronously, right here, is both correct AND sufficient —
+  // no additional defer/debounce wrapper is needed or wanted.
+  assert.doesNotMatch(observerBlock[0], /setTimeout/, 'the observer callback must not defer its repair check via setTimeout — that reintroduces a visible one-frame flash on every repair');
+  assert.match(observerBlock[0], /getElementById\('ycr-badge'\)/, 'the callback must still perform the actual repair check');
 });

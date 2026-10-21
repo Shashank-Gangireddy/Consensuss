@@ -136,15 +136,22 @@
   function runExclusive(fn) {
     if (inFlight && inFlight.gen === stateGeneration) return null;
     const gen = stateGeneration;
-    const promise = (async () => {
-      try {
-        return await fn(gen);
-      } finally {
-        if (inFlight && inFlight.promise === promise) inFlight = null;
-      }
-    })();
-    inFlight = { gen, promise };
-    return promise;
+    // Claim the lock BEFORE invoking fn, and release by slot identity, so a
+    // fn that throws synchronously still releases it, and a stale run's
+    // release can never clear a newer generation's slot (resetState()
+    // replaces inFlight on navigation).
+    const slot = { gen, promise: null };
+    inFlight = slot;
+    let started;
+    try {
+      started = Promise.resolve(fn(gen));
+    } catch (err) {
+      started = Promise.reject(err);
+    }
+    slot.promise = started.finally(() => {
+      if (inFlight === slot) inFlight = null;
+    });
+    return slot.promise;
   }
 
   function freshState() {

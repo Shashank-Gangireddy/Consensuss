@@ -199,7 +199,11 @@ function renderConsensusResult(state) {
 
   if (lowCount != null) {
     const fetched = r.commentsFetched != null ? r.commentsFetched : '?';
-    $('usageLine').textContent = `${lowCount}/${fetched} comments usable · no model call ($0)`;
+    // A below-floor redo still distills the note into guidance (one small
+    // paid call); only an untouched below-floor result is truly free.
+    $('usageLine').textContent = r.estCostUSD > 0
+      ? `${lowCount}/${fetched} comments usable · no rating call · note distilled ~$${r.estCostUSD.toFixed(5)}`
+      : `${lowCount}/${fetched} comments usable · no model call ($0)`;
   } else if (r.tokenUsage) {
     const t = r.tokenUsage;
     const fetched = r.commentsFetched != null ? r.commentsFetched : '?';

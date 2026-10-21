@@ -2028,6 +2028,54 @@ async function logAnalysis(entry) {
   await chrome.storage.local.set({ history: list });
 }
 
+// Turns a redo note into a standing guidance rule (see distillGuidance()).
+// Shared by analyzeClaim()'s model path and its below-floor path: the
+// distillation only needs the title, the cached prior result and the note,
+// not the model's fresh analysis, so a correction on a video with too few
+// comments to re-rate is still learned from rather than silently dropped.
+// A no-op (and no paid call) without a non-blank note.
+async function distillNoteIntoGuidance({ title, category, videoFormat, priorResult, meta, cfg, provider, pricing }) {
+  let newGuidanceRule = null;
+  let distillCostUSD = 0;
+  if (!(meta.userNote && meta.userNote.trim())) return { newGuidanceRule, distillCostUSD };
+  try {
+    const distilled = await distillGuidance({
+      title,
+      category,
+      videoFormat,
+      priorResult,
+      userNote: meta.userNote,
+      cfg,
+      provider
+    });
+    if (distilled.usage) distillCostUSD = estimateCost(distilled.usage, pricing);
+    if (distilled.applicable) {
+      const existing = await getGuidanceStore();
+      const dupe = existing.find(g => g.active !== false && textSimilarity(g.rule, distilled.rule) > 0.6);
+      if (!dupe) {
+        newGuidanceRule = await addGuidance({
+          id: (crypto.randomUUID && crypto.randomUUID()) || String(Date.now()) + Math.random(),
+          rule: distilled.rule,
+          scope: distilled.scope,
+          severity: distilled.severity, // 'critical' (creator genuineness/trust) or 'normal' (ordinary quality lesson) — see DISTILL_SYSTEM_PROMPT
+          active: true,
+          createdAt: Date.now(),
+          sourceVideoId: meta.videoId || null,
+          sourceVideoTitle: title,
+          sourceNote: meta.userNote,
+          timesApplied: 0
+        });
+      }
+    }
+  } catch (err) {
+    // Distillation is a nice-to-have on top of the redo itself — never
+    // let a failure here (bad JSON, provider hiccup) block the redo from
+    // completing and logging normally.
+    console.warn('[Consensus] Guidance distillation failed:', err);
+  }
+  return { newGuidanceRule, distillCostUSD };
+}
+
 async function analyzeClaim(title, comments, meta = {}) {
   const settings = await getSettings();
   if (!settings.apiKey) {
@@ -2079,13 +2127,31 @@ async function analyzeClaim(title, comments, meta = {}) {
       contested: false,
       guidance_enforcement: null
     };
+    // No rating call, but a redo note is not dropped: distillation doesn't
+    // depend on the model's analysis, so it still runs — as a paid call,
+    // so it takes a rate-limit slot first (a whitespace-only or absent
+    // note makes no call and consumes nothing).
+    let newGuidanceRule = null;
+    let distillCostUSD = 0;
+    if (meta.userNote && meta.userNote.trim()) {
+      await checkAnalysisCooldown(meta.videoId);
+      ({ newGuidanceRule, distillCostUSD } = await distillNoteIntoGuidance({
+        title,
+        category: lowResult.content_category,
+        videoFormat: lowResult.video_format,
+        priorResult, meta, cfg, provider,
+        pricing: await getPricing(provider)
+      }));
+    }
     return finalizeClaimResult(lowResult, {
       title, meta, settings, provider, totalFetched,
       analyzedCount: selectedComments.length,
+      // tokenUsage covers the rating call only (same as the model path,
+      // where distillation cost is folded into estCostUSD alone).
       usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-      estCostUSD: 0,
+      estCostUSD: distillCostUSD,
       guidanceApplied: [],
-      newGuidanceRule: null
+      newGuidanceRule
     });
   }
 
@@ -2204,45 +2270,12 @@ async function analyzeClaim(title, comments, meta = {}) {
   // OTHER videos benefit too, not just a one-off redo of this one. Runs as
   // a second, small LLM call — only when a human note was actually
   // provided (i.e. this is a correction-driven redo, not a plain analysis).
-  let newGuidanceRule = null;
-  let distillCostUSD = 0;
-  if (meta.userNote && meta.userNote.trim()) {
-    try {
-      const distilled = await distillGuidance({
-        title,
-        category: result.content_category,
-        videoFormat: result.video_format,
-        priorResult,
-        userNote: meta.userNote,
-        cfg,
-        provider
-      });
-      if (distilled.usage) distillCostUSD = estimateCost(distilled.usage, pricing);
-      if (distilled.applicable) {
-        const existing = await getGuidanceStore();
-        const dupe = existing.find(g => g.active !== false && textSimilarity(g.rule, distilled.rule) > 0.6);
-        if (!dupe) {
-          newGuidanceRule = await addGuidance({
-            id: (crypto.randomUUID && crypto.randomUUID()) || String(Date.now()) + Math.random(),
-            rule: distilled.rule,
-            scope: distilled.scope,
-            severity: distilled.severity, // 'critical' (creator genuineness/trust) or 'normal' (ordinary quality lesson) — see DISTILL_SYSTEM_PROMPT
-            active: true,
-            createdAt: Date.now(),
-            sourceVideoId: meta.videoId || null,
-            sourceVideoTitle: title,
-            sourceNote: meta.userNote,
-            timesApplied: 0
-          });
-        }
-      }
-    } catch (err) {
-      // Distillation is a nice-to-have on top of the redo itself — never
-      // let a failure here (bad JSON, provider hiccup) block the redo from
-      // completing and logging normally.
-      console.warn('[Consensus] Guidance distillation failed:', err);
-    }
-  }
+  const { newGuidanceRule, distillCostUSD } = await distillNoteIntoGuidance({
+    title,
+    category: result.content_category,
+    videoFormat: result.video_format,
+    priorResult, meta, cfg, provider, pricing
+  });
 
   return finalizeClaimResult(result, {
     title, meta, settings, provider, totalFetched,

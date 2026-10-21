@@ -117,6 +117,67 @@ test('insufficient-floor: a failed quip storage read does not wedge later picks'
   assert.equal(storageLocal._dump().quirkIndex, 1);
 });
 
+// REDO_WITH_NOTE below the floor: the rating call is skipped, but the
+// correction is not dropped. Guidance distillation only needs the title,
+// the cached prior result and the note (not the model's analysis), so it
+// still runs, as a paid call that goes through the rate limiter.
+function distillFetch(bg, rule = 'Treat sponsored segments as undisclosed shilling only when commenters say so') {
+  const calls = [];
+  bg.setFetch(async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ applicable: true, rule, scope: 'global', severity: 'normal' }) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }),
+    };
+  });
+  return calls;
+}
+
+test('insufficient-floor: a redo note below the floor is still distilled into guidance (one paid call, no rating call)', async () => {
+  const bg = loadBackground();
+  await bg.storageLocal.set({ settings: SETTINGS });
+  const calls = distillFetch(bg);
+  const result = await bg.context.analyzeClaim('t', DISTINCT_COMMENTS.slice(0, 3), { videoId: 'abcdefghijk', userNote: 'The creator was paid for this', redoOfId: 'x' });
+
+  assert.equal(calls.length, 1, 'exactly one provider call: the distillation');
+  assert.match(calls[0].messages[0].content, /GENERALIZED standing rule/, 'the one call is the distillation prompt');
+  assert.match(calls[0].messages[1].content, /The creator was paid for this/);
+  assert.equal(result.rating, null);
+  assert.equal(result.verdict, 'Insufficient Evidence');
+  assert.equal(result.low_comment_count, 3);
+  assert.equal(result.note_not_applied, undefined);
+  assert.ok(result.newGuidanceRule, 'a rule was learned from the note');
+  const { learnedGuidance, history } = bg.storageLocal._dump();
+  assert.equal(learnedGuidance.length, 1);
+  assert.equal(learnedGuidance[0].sourceNote, 'The creator was paid for this');
+  assert.equal(history[0].newGuidanceRuleId, result.newGuidanceRule.id);
+  assert.equal(history[0].note, 'The creator was paid for this');
+  const rate = bg.storageSession._dump().rateLimitState;
+  assert.ok(rate.analysis.abcdefghijk, 'distillation consumed a rate-limit slot');
+  assert.equal(rate.global.length, 1);
+});
+
+test('insufficient-floor: below-floor distillation is blocked by the rate limiter like any paid call', async () => {
+  const bg = loadBackground();
+  await bg.storageLocal.set({ settings: SETTINGS });
+  const calls = distillFetch(bg);
+  const meta = { videoId: 'abcdefghijk', userNote: 'note one', redoOfId: 'x' };
+  await bg.context.analyzeClaim('t', DISTINCT_COMMENTS.slice(0, 3), meta);
+  await assert.rejects(bg.context.analyzeClaim('t', DISTINCT_COMMENTS.slice(0, 3), { ...meta, userNote: 'note two' }), /wait|cooldown|too many|seconds/i);
+  assert.equal(calls.length, 1, 'second distillation never reached the provider');
+});
+
+test('insufficient-floor: a whitespace-only note below the floor makes no paid call', async () => {
+  const { context, fetchCalls } = await setup();
+  const result = await context.analyzeClaim('t', DISTINCT_COMMENTS.slice(0, 3), { videoId: 'abcdefghijk', userNote: '   ' });
+  assert.equal(fetchCalls(), 0);
+  assert.equal(result.newGuidanceRule, null);
+});
+
 test('insufficient-floor: zero comments also short-circuits (no provider call)', async () => {
   const { context, fetchCalls } = await setup();
   const result = await context.analyzeClaim('t', [], { videoId: 'abcdefghijk' });
@@ -174,6 +235,14 @@ test('insufficient-floor: popup shows the quip as the summary plus "Only N usabl
   window.renderState(doneState({ rating: 7, verdict: 'Mostly Confirmed', summary: 's', supporting_points: [], contradicting_points: [] }));
   assert.equal(document.getElementById('lowCommentLine').classList.contains('hidden'), true);
   assert.equal(document.getElementById('ratingNum').textContent, '7');
+});
+
+test('insufficient-floor: popup does not claim "no model call ($0)" when a below-floor redo note was distilled', async () => {
+  const { window, document } = await loadPopup();
+  window.renderState(doneState({ rating: null, verdict: 'Insufficient Evidence', summary: EXPECTED_QUIPS[1], low_comment_count: 3, supporting_points: [], contradicting_points: [], tokenUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, estCostUSD: 0.00012, commentsAnalyzed: 3, commentsFetched: 5, newGuidanceRule: { id: 'g' } }));
+  const line = document.getElementById('usageLine').textContent;
+  assert.doesNotMatch(line, /no model call/);
+  assert.match(line, /3\/5 comments usable · no rating call · note distilled ~\$0\.00012/);
 });
 
 test('insufficient-floor: popup still hides the number for an old history entry that stored a rating with Insufficient Evidence', async () => {

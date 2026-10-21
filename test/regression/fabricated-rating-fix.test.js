@@ -1,34 +1,15 @@
 'use strict';
-// Regression coverage for two related bugs in analyzeClaim()'s rating
-// post-processing:
-//
-//   1. A missing/non-numeric model rating used to silently default to a
-//      fake "neutral" 5 (Math.round(Number(result.rating) || 5)) — a
-//      plausible-looking but entirely made-up score. Now it must throw
-//      instead, surfacing as an explicit "Rating failed" error state
-//      rather than a fabricated result the user has no way to distinguish
-//      from a real one.
-//   2. Even when the deterministic MIN_COMMENTS_FOR_CLAIM_VERDICT floor
-//      correctly forces verdict to "Insufficient Evidence", the numeric
-//      rating was left in place — the UI (content.js/popup.js/dashboard.js)
-//      could show "5/10 — Insufficient Evidence", which reads as a real
-//      score even though there isn't one. That UI-layer suppression is
-//      covered by the source-level checks below (background.js's own
-//      contract is unchanged: it still returns a clamped numeric rating —
-//      see the prompt-injection test suite for that guarantee — the fix is
-//      entirely in what the UI displays for it).
+// Regression coverage for analyzeClaim()'s refusal to fabricate results:
+// a missing/malformed/out-of-range rating or a missing/non-enum verdict
+// fails the analysis (surfaced as "Rating failed") instead of being
+// defaulted, coerced or clamped. Insufficient-Evidence/no-rating behavior
+// (backend + badge/popup/dashboard rendering) is covered by
+// insufficient-evidence-floor.test.js.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const { loadBackground } = require('../helpers/load-background');
-
-const ROOT = path.join(__dirname, '..', '..');
-function readSource(file) {
-  return fs.readFileSync(path.join(ROOT, file), 'utf8');
-}
 
 const DISTINCT_COMMENTS = [
   'The battery life on this thing is incredible honestly',
@@ -156,22 +137,4 @@ test('strict-verdict: VALID_CLAIM_VERDICTS equals the verdict list in the prompt
   const fromPrompt = [...line.matchAll(/"([^"]+)"/g)].map((m) => m[1]).filter((v) => v !== 'verdict');
   const valid = vm.runInContext('[...VALID_CLAIM_VERDICTS]', context);
   assert.deepEqual([...fromPrompt].sort(), [...valid].sort());
-});
-
-test('insufficient-evidence-rating-suppression: content.js badge rendering omits the numeric "N/10" prefix when verdict is Insufficient Evidence', () => {
-  const src = readSource('content.js');
-  const block = src.match(/\} else if \(state\.status === 'done' && state\.result\) \{[\s\S]*?\n    \} else if \(state\.status === 'error'\)/);
-  assert.ok(block, 'the done-with-result badge rendering branch must exist');
-  assert.match(block[0], /isInsufficient/, 'the badge renderer must special-case Insufficient Evidence');
-  assert.match(block[0], /verdict === 'Insufficient Evidence'/, 'the special-case must be gated on verdict, not some other field');
-});
-
-test('insufficient-evidence-rating-suppression: popup.js hero rendering hides the numeric rating when verdict is Insufficient Evidence', () => {
-  const src = readSource('popup.js');
-  assert.match(src, /isInsufficient\s*=\s*r\.verdict\s*===\s*'Insufficient Evidence'/, 'popup.js must gate the rating-number display on verdict === Insufficient Evidence');
-});
-
-test('insufficient-evidence-rating-suppression: dashboard.js result-cell rendering omits the "N/10" badge when verdict is Insufficient Evidence', () => {
-  const src = readSource('dashboard.js');
-  assert.match(src, /isInsufficient\s*=\s*entry\.verdict\s*===\s*'Insufficient Evidence'/, 'dashboard.js must gate the rating badge on verdict === Insufficient Evidence');
 });

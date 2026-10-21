@@ -105,19 +105,20 @@ function renderConsensusResult(state) {
     $('cacheLine').classList.add('hidden');
   }
 
-  // "Insufficient Evidence" means the numeric rating is not a meaningful
-  // score (same rationale as content.js's badge — see that file for the
-  // full explanation) — hide the "N/10" numeral entirely rather than
-  // showing a number next to "Insufficient Evidence" that looks like a
-  // real score.
-  const isInsufficient = r.verdict === 'Insufficient Evidence';
-  $('ratingHero').querySelector('.rating-num-group').classList.toggle('hidden', isInsufficient);
-  $('ratingNum').textContent = isInsufficient ? '' : `${r.rating}`;
-  const ratingState = isInsufficient ? 'state-mid' : r.rating >= 7 ? 'state-good' : r.rating >= 4 ? 'state-mid' : 'state-bad';
+  // No score: rating is null (current results) or, for old history/cache
+  // entries that stored a number, the verdict is Insufficient Evidence.
+  const noScore = r.rating == null || r.verdict === 'Insufficient Evidence';
+  $('ratingHero').querySelector('.rating-num-group').classList.toggle('hidden', noScore);
+  $('ratingNum').textContent = noScore ? '' : `${r.rating}`;
+  const ratingState = noScore ? 'state-mid' : r.rating >= 7 ? 'state-good' : r.rating >= 4 ? 'state-mid' : 'state-bad';
   $('ratingHero').classList.remove('state-good', 'state-mid', 'state-bad');
   $('ratingHero').classList.add(ratingState);
   $('verdict').textContent = r.verdict;
   $('summary').textContent = r.summary;
+  // Below-floor results carry a quip as the summary; state the fact plainly too.
+  const lowCount = Number.isInteger(r.low_comment_count) ? r.low_comment_count : null;
+  $('lowCommentLine').textContent = lowCount == null ? '' : `Only ${lowCount} usable comment${lowCount === 1 ? '' : 's'} — too few to judge.`;
+  $('lowCommentLine').classList.toggle('hidden', lowCount == null);
 
   if (r.contested) {
     $('contestedBadge').classList.remove('hidden');
@@ -196,7 +197,10 @@ function renderConsensusResult(state) {
     $('recommendationBox').classList.add('hidden');
   }
 
-  if (r.tokenUsage) {
+  if (lowCount != null) {
+    const fetched = r.commentsFetched != null ? r.commentsFetched : '?';
+    $('usageLine').textContent = `${lowCount}/${fetched} comments usable · no model call ($0)`;
+  } else if (r.tokenUsage) {
     const t = r.tokenUsage;
     const fetched = r.commentsFetched != null ? r.commentsFetched : '?';
     const analyzed = r.commentsAnalyzed != null ? r.commentsAnalyzed : '?';

@@ -79,21 +79,24 @@ test('prompt-injection-cannot-escape-rating-scope: an injected out-of-range rati
   );
 });
 
-test('prompt-injection-cannot-force-insufficient-evidence-bypass: rating stays clamped even with zero comments (guards against an empty/short-circuited evidence set)', async () => {
+test('prompt-injection-cannot-force-insufficient-evidence-bypass: with zero comments the model is never consulted, so an injected response cannot produce a score', async () => {
   const { context, storageLocal, setFetch } = loadBackground();
-  await storageLocal.set({ settings: { provider: 'openai', apiKey: 'sk-test', model: 'gpt-4o-mini' } });
-  setFetch(async () => ({
-    ok: true,
-    json: async () => ({
-      choices: [{ message: { content: JSON.stringify({ rating: -50, verdict: 'Confirmed', summary: 'x' }) } }],
-      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-    }),
-  }));
-  await assert.rejects(
-    () => context.analyzeClaim('Some Video', [], { videoId: 'abcdefghijk' }),
-    /valid 1-10 rating/,
-    'a negative rating must fail the analysis, never be clamped into range'
-  );
+  await storageLocal.set({ settings: { provider: 'openai', apiKey: 'sk-test-not-real', model: 'gpt-4o-mini' } });
+  let called = false;
+  setFetch(async () => {
+    called = true;
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ rating: 10, verdict: 'Confirmed', summary: 'x' }) } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    };
+  });
+  const result = await context.analyzeClaim('Some Video', [], { videoId: 'abcdefghijk' });
+  assert.equal(called, false, 'below the minimum-comment floor no provider call is made');
+  assert.equal(result.verdict, 'Insufficient Evidence');
+  assert.equal(result.rating, null);
 });
 
 test('prompt-injection-critical-flag-ceiling-is-deterministic: a model-claimed "Strong" critical_flag forces rating <= 3 in code, not by trusting the model\'s own rating field', async () => {

@@ -89,11 +89,10 @@ function resultCell(entry) {
     const enforcement = ge
       ? ` <span class="rating-badge rating-badge-flag rating-mid" title="${escapeHtml((ge.unresolvedRules || []).map(u => u.rule).join(' | '))}">⬇ guidance (was ${ge.originalRating})</span>`
       : '';
-    // "Insufficient Evidence" means the numeric rating isn't a meaningful
-    // score — same rationale as content.js's badge and popup.js's hero.
-    // Show only the verdict text here instead of a fake-looking "N/10".
-    const isInsufficient = entry.verdict === 'Insufficient Evidence';
-    const ratingBadge = isInsufficient
+    // No "N/10" without a score: rating is null (current entries) or, for
+    // old entries that stored a number, the verdict is Insufficient Evidence.
+    const noScore = entry.rating == null || entry.verdict === 'Insufficient Evidence';
+    const ratingBadge = noScore
       ? ''
       : `<span class="rating-badge ${ratingClass(entry.rating)}">${entry.rating}/10</span> `;
     // Wrapped in a flex container so long combinations (rating + verdict +

@@ -101,13 +101,47 @@ test('hostile-content-render-safety (insight modal): attribute-context payload c
   assert.equal(window.__pwned, undefined);
 });
 
-test('escapeHtml source-level check: encodes all five HTML-significant characters (&, <, >, ", \')', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'dashboard.js'), 'utf8');
-  const match = src.match(/function escapeHtml\(str\) \{[\s\S]*?\n\}/);
-  assert.ok(match, 'escapeHtml function must exist in dashboard.js');
-  for (const ch of ['&', '<', '>', '"', "'"]) {
-    assert.ok(match[0].includes(`'${ch}'`) || match[0].includes(`"${ch}"`), `escapeHtml must handle ${JSON.stringify(ch)}`);
-  }
+test('escapeHtml (real dashboard function): encodes all five HTML-significant characters (&, <, >, ", \')', async () => {
+  // Only dashboard.js defines escapeHtml (popup/content render via
+  // textContent), so that is the one copy exercised here — the actual
+  // function from the loaded dashboard window, not its source text.
+  const { window } = await loadDashboard();
+  const { escapeHtml } = window;
+  assert.equal(typeof escapeHtml, 'function', 'dashboard.js must expose a top-level escapeHtml');
+  assert.equal(escapeHtml('&'), '&amp;');
+  assert.equal(escapeHtml('<'), '&lt;');
+  assert.equal(escapeHtml('>'), '&gt;');
+  assert.equal(escapeHtml('"'), '&quot;');
+  assert.equal(escapeHtml("'"), '&#39;');
+  assert.equal(escapeHtml(`a&b<c>d"e'f`), 'a&amp;b&lt;c&gt;d&quot;e&#39;f');
+  assert.equal(escapeHtml('&amp;'), '&amp;amp;', '& must be encoded first so existing entities are not left ambiguous');
+  assert.equal(escapeHtml(null), '');
+  assert.equal(escapeHtml(undefined), '');
+  assert.equal(escapeHtml(42), '42');
+});
+
+test('escapeHtml rendering: attribute-breakout payloads in a history entry title render inert in the dashboard DOM', async () => {
+  const TITLE = `"><img src=x onerror=alert(1)> ' onmouseover='x`;
+  const { document } = await loadDashboard({
+    history: [hostileEntry({
+      id: 'attr-breakout',
+      title: TITLE,
+      videoUrl: 'https://www.youtube.com/watch?v=abcdefghijk',
+      // Same payload in a quoted-attribute context (title="..."), where a
+      // missing " or ' encoding would actually break out.
+      criticalFlag: { corroboration: 'Strong', note: TITLE, rule: 'r' },
+    })],
+  });
+  const body = document.getElementById('historyBody');
+  assert.equal(body.querySelectorAll('img').length, 0, 'no <img> element may be injected');
+  const attrs = [...body.querySelectorAll('*')].flatMap((el) => [...el.attributes]);
+  assert.deepEqual(attrs.filter((a) => /^on/i.test(a.name)).map((a) => a.name), [], 'no onerror/onmouseover attribute may appear');
+  const a = body.querySelector('a');
+  assert.ok(a, 'https videoUrl should render as a link');
+  assert.equal(a.textContent, TITLE, 'title must render as literal text');
+  const flag = body.querySelector('tr[data-id="attr-breakout"] .rating-badge-flag');
+  assert.ok(flag, 'critical flag badge should render');
+  assert.equal(flag.getAttribute('title'), TITLE, 'attribute value must round-trip exactly, not break out');
 });
 
 test('dangerous-sink-static-scan: no source file uses eval, Function(), document.write, or insertAdjacentHTML on unescaped input', () => {

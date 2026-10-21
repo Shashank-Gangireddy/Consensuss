@@ -1001,9 +1001,9 @@
   //   1. YouTube's own custom events (yt-navigate-finish fires on virtually
   //      every SPA transition; yt-page-data-updated is a second, slightly
   //      different signal some YouTube builds use instead/also).
-  //   2. History API hooks (pushState/replaceState/popstate) — YouTube
-  //      updates the URL via pushState on every video change, so patching
-  //      these catches transitions even if YT's custom events don't fire.
+  //   2. popstate (back/forward). pushState/replaceState can't be hooked
+  //      from here: this content script runs in the isolated world, so
+  //      wrapping `history` would never see YouTube's own calls.
   //   3. A cheap poll (every 1s) comparing the URL's video id against what
   //      we last rendered — this is the ultimate fallback and guarantees we
   //      can never get permanently stuck on a stale video, regardless of
@@ -1074,21 +1074,6 @@
   document.addEventListener('yt-page-data-updated', checkForNavigation);
   window.addEventListener('popstate', checkForNavigation);
   window.addEventListener('load', checkForNavigation);
-
-  // Patch pushState/replaceState so we hear about YouTube's own client-side
-  // URL changes, which is how it actually navigates between videos.
-  (function hookHistory() {
-    const wrap = fnName => {
-      const original = history[fnName];
-      history[fnName] = function (...args) {
-        const result = original.apply(this, args);
-        checkForNavigation();
-        return result;
-      };
-    };
-    wrap('pushState');
-    wrap('replaceState');
-  })();
 
   // Belt-and-suspenders poll — catches anything the above missed.
   setInterval(checkForNavigation, 1000);

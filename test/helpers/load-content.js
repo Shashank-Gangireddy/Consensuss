@@ -231,6 +231,10 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
         if (h1) h1.textContent = newTitle;
       }
       window.history.pushState({}, '', `/watch?v=${newVideoId}`);
+      // YouTube announces SPA transitions with yt-navigate-finish; that (and
+      // the 1s poll) is how content.js learns about them — it runs in the
+      // isolated world and cannot observe the page's pushState calls.
+      window.document.dispatchEvent(new window.Event('yt-navigate-finish'));
     },
     async tick(ms = 5) {
       await new Promise((r) => setTimeout(r, ms));

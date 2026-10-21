@@ -107,3 +107,7 @@ test('script-injection-target-allowlist: every chrome.scripting.executeScript/in
     }
   }
 });
+
+test('manifest: minimum_chrome_version is 102 (chrome.storage.session requirement)', () => {
+  assert.equal(manifest.minimum_chrome_version, '102');
+});

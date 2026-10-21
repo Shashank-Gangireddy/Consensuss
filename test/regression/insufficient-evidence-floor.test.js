@@ -183,8 +183,8 @@ test('insufficient-floor: dashboard renders no N/10 for null ratings, stats have
   assert.equal(lowRow.split(',')[ratingIdx], '');
 });
 
-test('insufficient-floor: on-page badge shows "Insufficient Evidence" (no N/10) and the quip in its tooltip', async () => {
-  const h = await loadContent({ videoId: vid('ie1'), title: 'Quiet video' });
+test('insufficient-floor: on-page badge shows "Insufficient Evidence" (no N/10) and the quip in its tooltip', async (t) => {
+  const h = await loadContent({ t, videoId: vid('ie1'), title: 'Quiet video' });
   h.seedYtContext({ topToken: 'x'.repeat(30), newestToken: 'x'.repeat(30) });
   try {
     const scrapeP = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });

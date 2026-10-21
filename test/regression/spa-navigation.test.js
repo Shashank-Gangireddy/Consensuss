@@ -17,8 +17,8 @@ test('spa-nav: manifest runs content.js in the isolated world (so a history hook
   assert.notEqual(entry.world, 'MAIN');
 });
 
-test('spa-nav: content.js does not patch history.pushState/replaceState', async () => {
-  const h = await loadContent({ videoId: vid('nav1'), title: 'Nav One' });
+test('spa-nav: content.js does not patch history.pushState/replaceState', async (t) => {
+  const h = await loadContent({ t, videoId: vid('nav1'), title: 'Nav One' });
   try {
     const proto = h.window.History.prototype;
     assert.equal(h.window.history.pushState, proto.pushState);
@@ -28,8 +28,8 @@ test('spa-nav: content.js does not patch history.pushState/replaceState', async 
   }
 });
 
-test('spa-nav: a URL change announced by yt-navigate-finish resets state for the new video', async () => {
-  const h = await loadContent({ videoId: vid('nav2'), title: 'Nav Two' });
+test('spa-nav: a URL change announced by yt-navigate-finish resets state for the new video', async (t) => {
+  const h = await loadContent({ t, videoId: vid('nav2'), title: 'Nav Two' });
   try {
     const next = vid('nav3');
     h.document.querySelector('#title h1 yt-formatted-string').textContent = 'Nav Three';

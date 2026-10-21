@@ -23,8 +23,8 @@ const T30 = 'x'.repeat(30);
 // microtasks) without letting any timer/macrotask run.
 const flushMicrotasks = () => new Promise((r) => queueMicrotask(r));
 
-test('flicker-fix: a removed badge is repaired within the same microtask checkpoint (no timers)', async () => {
-  const h = await loadContent({ videoId: vid('flka'), title: 'Flicker Burst Test' });
+test('flicker-fix: a removed badge is repaired within the same microtask checkpoint (no timers)', async (t) => {
+  const h = await loadContent({ t, videoId: vid('flka'), title: 'Flicker Burst Test' });
   const container = h.document.getElementById('above-the-fold');
   assert.ok(h.document.getElementById('ycr-badge'), 'badge must exist on initial load');
 
@@ -42,8 +42,8 @@ test('flicker-fix: a removed badge is repaired within the same microtask checkpo
   await h.close();
 });
 
-test('flicker-fix: after YouTube swaps the observed container, the observer re-scopes on navigation and keeps repairing the badge', async () => {
-  const h = await loadContent({ videoId: vid('flkc'), title: 'Container Swap' });
+test('flicker-fix: after YouTube swaps the observed container, the observer re-scopes on navigation and keeps repairing the badge', async (t) => {
+  const h = await loadContent({ t, videoId: vid('flkc'), title: 'Container Swap' });
   const oldContainer = h.document.getElementById('above-the-fold');
   assert.ok(oldContainer.querySelector('#ycr-badge'));
 
@@ -66,8 +66,8 @@ test('flicker-fix: after YouTube swaps the observed container, the observer re-s
   await h.close();
 });
 
-test('flicker-fix: DOM mutations far from the title area do not trigger any badge recreation at all', async () => {
-  const h = await loadContent({ videoId: vid('flkb'), title: 'Unrelated Noise Test' });
+test('flicker-fix: DOM mutations far from the title area do not trigger any badge recreation at all', async (t) => {
+  const h = await loadContent({ t, videoId: vid('flkb'), title: 'Unrelated Noise Test' });
   const originalBadge = h.document.getElementById('ycr-badge');
   assert.ok(originalBadge);
   for (let i = 0; i < 20; i++) {
@@ -81,8 +81,8 @@ test('flicker-fix: DOM mutations far from the title area do not trigger any badg
   await h.close();
 });
 
-test('flicker-fix: updateBadge() never rewrites className/textContent/title with an identical value', async () => {
-  const h = await loadContent({ videoId: vid('flkd'), title: 'Diffed Writes' });
+test('flicker-fix: updateBadge() never rewrites className/textContent/title with an identical value', async (t) => {
+  const h = await loadContent({ t, videoId: vid('flkd'), title: 'Diffed Writes' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   const badge = h.document.getElementById('ycr-badge');
 

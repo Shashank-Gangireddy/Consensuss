@@ -407,16 +407,37 @@ async function redoWithNote(id, trInitial) {
     statusNow.textContent = 'Re-scraping comments & re-analyzing…';
     const resp = await sendRedoWithRecovery(tabId, { userNote: noteVal, redoOfId: id });
     if (!resp?.ok) throw new Error(resp?.error || 'Unknown error');
-    const learnedRule = resp.state?.result?.newGuidanceRule;
+    // runAnalysis() catches its own failures (cooldown, API error) and
+    // reports them as state.status 'error' inside an ok:true response, with
+    // state.result possibly still holding the PREVIOUS run's result. Treat
+    // that as a failure so a stale result is never reported as this redo.
+    if (resp.state?.status === 'error') throw new Error(resp.state.error || 'Unknown error');
+    const result = resp.state?.result;
+    const learnedRule = result?.newGuidanceRule;
+    // low_comment_count is set only when the comment floor skipped the
+    // rating call, so there is no new rating to point at; say why, and
+    // whether the note still became a rule (distillation runs regardless).
+    const lowCount = typeof result?.low_comment_count === 'number' ? result.low_comment_count : null;
+    let doneMsg;
+    if (lowCount != null) {
+      doneMsg = `Too few comments to re-rate this video (${lowCount} usable).`;
+      if (noteVal) {
+        doneMsg += learnedRule
+          ? ' Your note was still saved as a guidance rule.'
+          : " Your note couldn't be turned into a rule.";
+      }
+    } else {
+      doneMsg = learnedRule
+        ? 'Done — new entry logged, and a new rule was learned (see Learned Guidance above).'
+        : 'Done — new entry logged below.';
+    }
     // The new analysis logs a fresh entry, which fires onChanged and
     // re-renders — the old row for `id` still exists (redo doesn't delete
     // it), just re-query once more to report success on the right node.
     const trDone = document.querySelector(`tr[data-id="${id}"]`);
     if (trDone) {
       const statusDone = trDone.querySelector('.redo-status');
-      statusDone.textContent = learnedRule
-        ? 'Done — new entry logged, and a new rule was learned (see Learned Guidance above).'
-        : 'Done — new entry logged below.';
+      statusDone.textContent = doneMsg;
       setTimeout(() => { statusDone.textContent = ''; }, 6000);
       trDone.querySelector('.redo-btn').disabled = false;
     }

@@ -23,6 +23,10 @@ together with 3.9.1, which was never pushed on its own.
   and nine others) plus a line saying how many comments were usable. A
   redo with a note on one of these videos still turns the note into a
   guidance rule.
+- The dashboard's redo status now says when a video had too few comments to
+  re-rate, with the usable count, and whether the note was still saved as a
+  guidance rule. A redo that failed inside the analysis (for example the
+  cooldown) now shows as "Failed" instead of "Done".
 
 **Recommendations and Reddit**
 - New `formats.js` holds the per-format recommendation rules, shared by the

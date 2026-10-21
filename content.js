@@ -918,22 +918,22 @@
       const cacheTag = state.fromCache ? ' · cached' : '';
       const tooltipDetail = `${dim}${fmt}${vol}${cacheTag}`.trim();
       const clickHint = state.fromCache ? 'Cached result — click to re-analyze' : 'Click to re-analyze';
-      // "Insufficient Evidence" means the numeric rating is not a
-      // meaningful score (it's whatever the model happened to return, or
-      // a code-forced floor) — showing "5/10 — Insufficient Evidence"
-      // reads as a real score even though there isn't one. Suppress the
-      // "N/10" prefix in that specific case; the idle/neutral styling
-      // (ycr-idle, not ratingClass's good/mid/bad) makes the same point
-      // visually too.
-      const isInsufficient = state.result.verdict === 'Insufficient Evidence';
-      if (isInsufficient) {
+      // No "N/10" without a score: rating is null (current results) or,
+      // for old cached entries that stored a number, the verdict is
+      // Insufficient Evidence. Below-floor results put the quip and the
+      // usable-comment count in the tooltip.
+      const noScore = state.result.rating == null || state.result.verdict === 'Insufficient Evidence';
+      let quip = '';
+      if (noScore) {
         className += ' ycr-idle';
         textContent = 'Insufficient Evidence';
+        const low = state.result.low_comment_count;
+        if (Number.isInteger(low)) quip = `${state.result.summary || ''} (Only ${low} usable comment${low === 1 ? '' : 's'} — too few to judge.) `;
       } else {
         className += ' ' + ratingClass(state.result.rating);
         textContent = `${state.result.rating}/10 — ${state.result.verdict}`;
       }
-      title = tooltipDetail ? `${tooltipDetail} — ${clickHint}` : clickHint;
+      title = quip + (tooltipDetail ? `${tooltipDetail} — ${clickHint}` : clickHint);
     } else if (state.status === 'error') {
       className += ' ycr-bad';
       textContent = `Rating failed — click for details`;

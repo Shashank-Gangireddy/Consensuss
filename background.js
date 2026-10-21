@@ -1,5 +1,7 @@
 // background.js — service worker: owns settings + calls the chosen LLM provider + logs usage/cost.
 
+importScripts('formats.js'); // CONSENSUS_FORMATS + hasUsableRecommendation (shared with popup.js)
+
 // USD per 1,000,000 tokens. Only used to estimate cost on the dashboard —
 // independent of any hardcoded model default (there isn't one; the user
 // must pick a model in Options, see getSettings()/requireModel() below).
@@ -93,6 +95,33 @@ function evidenceVolumeFor(analyzedCount) {
 // duplicated because the two constants are allowed to diverge later if the
 // claim vs. vibes paths turn out to need different thresholds).
 const MIN_COMMENTS_FOR_CLAIM_VERDICT = 6;
+
+// Below the floor analyzeClaim() skips the LLM call entirely and returns
+// "Insufficient Evidence" with one of these as the summary. Rotated via
+// chrome.storage.local.quirkIndex so consecutive low-comment videos cycle.
+const QUIRKY_LOW_COMMENT_MESSAGES = [
+  "Gang, atp just watch it through lmfao",
+  "Comment section's a ghost town. You're the focus group now.",
+  "Nobody's said anything yet. Go in blind and report back.",
+  "Not enough tea in the comments to spill. Watch it yourself.",
+  "The jury's still in the parking lot. Your call on this one.",
+  "We'd rate it, but the comments said basically nothing. Literally.",
+  "Too quiet in here. Watch it and drop the first real take.",
+  "Comments emptier than a group chat on a Monday morning.",
+  "No crowd, no verdict. Trust your gut on this one, chief.",
+  "Zero lore in the comments. You're going in raw.",
+];
+
+async function nextQuirkyLowCommentMessage() {
+  const n = QUIRKY_LOW_COMMENT_MESSAGES.length;
+  const { quirkIndex } = await chrome.storage.local.get('quirkIndex');
+  const i = Number.isInteger(quirkIndex) && quirkIndex >= 0 ? quirkIndex % n : 0;
+  await chrome.storage.local.set({ quirkIndex: (i + 1) % n });
+  return QUIRKY_LOW_COMMENT_MESSAGES[i];
+}
+
+// Exactly the verdict list in buildPrompt()'s JSON schema (a test pins the two together).
+const VALID_CLAIM_VERDICTS = new Set(['Confirmed', 'Mostly Confirmed', 'Mixed', 'Mostly Debunked', 'Debunked', 'Insufficient Evidence']);
 
 // ---------------------------------------------------------------------
 // Cost-runaway guard: a simple in-memory cooldown, keyed by videoId, on how
@@ -774,18 +803,6 @@ async function callGemini({ apiKey, model }, system, user) {
 
 const REDDIT_SEARCH_URL = 'https://www.reddit.com/search.json';
 
-// Video formats the PART 2 prompt above actually instructs the model to
-// fill top_recommendation in for (see the per-format rules starting
-// "video_format = ..." earlier in this file) — every other format is
-// explicitly told top_recommendation = null "(not applicable)". Mirrors
-// popup.js's FORMATS_WITH_RECOMMENDATION exactly; kept as a separate
-// constant here (background.js and popup.js run in different script
-// contexts with no shared module system) rather than a single source of
-// truth — if the prompt's format list changes, update both.
-const FORMATS_WITH_RECOMMENDATION = new Set([
-  'Comparison', 'List/Roundup', 'Review', 'Bug Fix / Patch / Troubleshooting', 'Tutorial/Howto', 'Advice/Opinion'
-]);
-
 const REDDIT_MAX_THREADS = 3;
 const REDDIT_COMMENTS_PER_THREAD = 12;
 const REDDIT_MAX_COMMENT_CHARS = 260;
@@ -1389,7 +1406,7 @@ function buildRedditValidatePrompt(title, ytResult, evidence) {
   const ytBlock = `YOUTUBE-DERIVED VERDICT (from this video's own comments):
 - video_format: ${ytResult.video_format || 'Other'}
 - rating_dimension: ${ytResult.rating_dimension || 'Comment Consensus'}
-- rating: ${ytResult.rating}/10
+- rating: ${ytResult.rating == null ? 'none (insufficient evidence)' : `${ytResult.rating}/10`}
 - verdict: ${ytResult.verdict}
 - summary: ${ytResult.summary}
 - crowd recommendation from YouTube comments: ${ytResult.top_recommendation || '(none)'}`;
@@ -1408,24 +1425,12 @@ async function validateWithReddit(meta) {
   const { title, ytResult } = meta;
   if (!ytResult) throw new Error('No existing analysis to validate — rate the claim first.');
 
-  // Defense-in-depth: the popup already hides the "Check against Reddit"
-  // button unless ytResult.top_recommendation exists AND video_format is
-  // one the model is actually asked to fill it in for (see popup.js —
-  // hasRecommendation / FORMATS_WITH_RECOMMENDATION), since with no crowd
-  // pick there's nothing specific to search for or corroborate. That's a
-  // UI-layer gate only though — a stray/replayed VALIDATE_WITH_REDDIT
-  // message, OR the model disobeying its own "top_recommendation = null,
-  // not applicable" instruction for an ineligible format, would otherwise
-  // still slip through and burn a paid query-builder LLM call with nothing
-  // legitimate to anchor the search on. Enforce the same two-part rule
-  // here, server-side. Checked before the cooldown below since this is a
-  // structural input problem, not a rate-limiting concern — it shouldn't
-  // consume a cooldown slot.
-  const hasUsableRecommendation =
-    ytResult.top_recommendation &&
-    String(ytResult.top_recommendation).trim() &&
-    FORMATS_WITH_RECOMMENDATION.has(ytResult.video_format);
-  if (!hasUsableRecommendation) {
+  // Defense-in-depth: the popup hides the "Check against Reddit" button
+  // unless hasUsableRecommendation() (formats.js) holds; enforce the same
+  // rule here so a stray/replayed message can't burn a paid query-builder
+  // call with nothing to anchor the search on. Checked before the cooldown
+  // since this is an input problem, not rate limiting.
+  if (!hasUsableRecommendation(ytResult)) {
     throw new Error('No crowd pick to check — Reddit validation requires a top_recommendation from the existing analysis.');
   }
 
@@ -1879,7 +1884,7 @@ Respond with STRICT JSON only, no markdown fences:
 
 async function distillGuidance({ title, category, videoFormat, priorResult, userNote, cfg, provider }) {
   const priorSummary = priorResult
-    ? `ORIGINAL VERDICT: ${priorResult.verdict} (${priorResult.rating}/10)\nORIGINAL SUMMARY: ${priorResult.summary}`
+    ? `ORIGINAL VERDICT: ${priorResult.verdict}${priorResult.rating == null ? '' : ` (${priorResult.rating}/10)`}\nORIGINAL SUMMARY: ${priorResult.summary}`
     : 'ORIGINAL VERDICT: (not available)';
   const user = `VIDEO TITLE: "${title}"\nCONTENT CATEGORY: ${category || 'Other'}\nVIDEO FORMAT: ${videoFormat || 'Other'}\n${priorSummary}\n\nHUMAN CORRECTION:\n"${userNote}"\n\nReturn the JSON now.`;
 
@@ -1976,6 +1981,35 @@ async function analyzeClaim(title, comments, meta = {}) {
   const cfg = { apiKey: settings.apiKey, model: settings.model };
   const provider = settings.provider || 'openai';
 
+  // Deterministic floor, checked BEFORE the paid call: too few usable
+  // comments to responsibly judge anything, so don't ask the model at all.
+  if (selectedComments.length < MIN_COMMENTS_FOR_CLAIM_VERDICT) {
+    const lowResult = {
+      content_category: 'Other',
+      video_format: 'Other',
+      rating_dimension: 'Comment Consensus',
+      rating: null,
+      verdict: 'Insufficient Evidence',
+      summary: await nextQuirkyLowCommentMessage(),
+      low_comment_count: selectedComments.length,
+      supporting_points: [],
+      contradicting_points: [],
+      top_recommendation: null,
+      critical_flag: null,
+      evidence_volume: evidenceVolumeFor(selectedComments.length),
+      contested: false,
+      guidance_enforcement: null
+    };
+    return finalizeClaimResult(lowResult, {
+      title, meta, settings, provider, totalFetched,
+      analyzedCount: selectedComments.length,
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      estCostUSD: 0,
+      guidanceApplied: [],
+      newGuidanceRule: null
+    });
+  }
+
   let outcome;
   if (provider === 'anthropic') outcome = await callAnthropic(cfg, system, user);
   else if (provider === 'gemini') outcome = await callGemini(cfg, system, user);
@@ -1984,31 +2018,27 @@ async function analyzeClaim(title, comments, meta = {}) {
   if (guidanceApplied.length) await bumpGuidanceUsage(guidanceApplied.map(g => g.id));
 
   const result = outcome.result;
-  // Do NOT silently default a missing/non-numeric rating to a fake
-  // "neutral" 5 — that produces a plausible-looking but entirely made-up
-  // score (e.g. a real incident where the model returned no usable rating
-  // and the UI still showed "5/10" as if it meant something). Treat a
-  // malformed rating field as a failed analysis instead, same as a
-  // malformed JSON response — the caller already surfaces thrown errors
-  // as an explicit "Rating failed" state rather than a fabricated result.
-  //
-  // Explicitly reject null/undefined/empty/non-numeric-type BEFORE the
-  // Number() coercion, not just after: Number(null) is 0 and Number('')
-  // is also 0 — both perfectly "finite" — so a bare Number.isFinite()
-  // check alone would silently accept an explicit `"rating": null` (a
-  // real shape a model can return) as a genuine rating of 0/1 instead of
-  // recognizing it as missing. Numeric strings ("7") are still accepted,
-  // matching the schema's documented "integer 1-10" contract loosely
-  // enough to tolerate a model that quotes the number.
-  const rawRating = result.rating;
-  const ratingLooksNumeric =
-    (typeof rawRating === 'number' || (typeof rawRating === 'string' && rawRating.trim() !== ''));
-  const numericRating = ratingLooksNumeric ? Number(rawRating) : NaN;
-  if (!Number.isFinite(numericRating)) {
-    throw new Error(`Model response is missing a valid numeric rating (got ${JSON.stringify(rawRating)}). Refusing to substitute a default score.`);
+  // No fabricated defaults: a rating that isn't a plain 1-10 number (or a
+  // plain numeric string — the model sometimes quotes it) fails the
+  // analysis, and so does a verdict outside the schema's list. The caller
+  // surfaces thrown errors as an explicit "Rating failed" state. Number()
+  // alone would accept "0x7"/""/null, and clamping would hide a broken
+  // response, hence the explicit shape check and range check.
+  if (!VALID_CLAIM_VERDICTS.has(result.verdict)) {
+    throw new Error(`Model response has an invalid verdict (got ${JSON.stringify(result.verdict)}). Refusing to substitute a default.`);
   }
-  result.rating = Math.max(1, Math.min(10, Math.round(numericRating)));
-  result.verdict = result.verdict || 'Insufficient Evidence';
+  if (result.verdict === 'Insufficient Evidence') {
+    // No meaningful score exists; whatever number the model sent is noise.
+    result.rating = null;
+  } else {
+    const rawRating = result.rating;
+    const n = typeof rawRating === 'number' ? rawRating
+      : (typeof rawRating === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(rawRating)) ? Number(rawRating) : NaN;
+    if (!Number.isFinite(n) || n < 1 || n > 10) {
+      throw new Error(`Model response has no valid 1-10 rating (got ${JSON.stringify(rawRating)}). Refusing to substitute a default score.`);
+    }
+    result.rating = Math.round(n);
+  }
   result.summary = result.summary || '';
   result.supporting_points = Array.isArray(result.supporting_points) ? result.supporting_points : [];
   result.contradicting_points = Array.isArray(result.contradicting_points) ? result.contradicting_points : [];
@@ -2020,15 +2050,6 @@ async function analyzeClaim(title, comments, meta = {}) {
       ? result.top_recommendation.trim()
       : null;
   result.evidence_volume = evidenceVolumeFor(selectedComments.length);
-
-  // Deterministic floor: too few comments to responsibly call a verdict,
-  // regardless of what the model returned — same principle as the Steam
-  // review-count gating and the equivalent floor in analyzeVibes below (a
-  // confident-sounding verdict off a handful of comments is misleading,
-  // not just imprecise).
-  if (selectedComments.length < MIN_COMMENTS_FOR_CLAIM_VERDICT) {
-    result.verdict = 'Insufficient Evidence';
-  }
 
   // Contested flag: Reddit's "Controversial" sort treats near-even
   // engagement on opposing views as a distinct, useful signal rather than
@@ -2059,7 +2080,7 @@ async function analyzeClaim(title, comments, meta = {}) {
       corroboration: result.critical_flag.corroboration,
       note: typeof result.critical_flag.note === 'string' ? result.critical_flag.note.trim() : ''
     };
-    if (result.critical_flag.corroboration === 'Strong') {
+    if (result.critical_flag.corroboration === 'Strong' && result.rating != null) {
       result.rating = Math.min(result.rating, 3);
     }
   } else {
@@ -2074,8 +2095,10 @@ async function analyzeClaim(title, comments, meta = {}) {
   // guidance can only ever apply a rating penalty here — it can no
   // longer be "narrated but not applied" by the model, because the model
   // never had the chance to narrate it in the first place.
-  const ordinaryGuidance = await getOrdinaryGuidanceForMatching();
-  const matchedRules = matchGuidanceAgainstResult(ordinaryGuidance, result);
+  // No rating (Insufficient Evidence) means nothing to penalize.
+  const matchedRules = result.rating == null
+    ? []
+    : matchGuidanceAgainstResult(await getOrdinaryGuidanceForMatching(), result);
   if (matchedRules.length) await bumpGuidanceUsage(matchedRules.map(g => g.id));
 
   if (matchedRules.length > 0) {
@@ -2138,6 +2161,20 @@ async function analyzeClaim(title, comments, meta = {}) {
     }
   }
 
+  return finalizeClaimResult(result, {
+    title, meta, settings, provider, totalFetched,
+    analyzedCount: selectedComments.length,
+    usage: outcome.usage,
+    estCostUSD: estCostUSD + distillCostUSD,
+    guidanceApplied,
+    newGuidanceRule
+  });
+}
+
+// Shared tail of analyzeClaim(): writes the history entry, attaches the
+// accounting fields, and caches the result. Used by both the model path and
+// the below-floor short-circuit so history/cache entries keep one shape.
+async function finalizeClaimResult(result, { title, meta, settings, provider, totalFetched, analyzedCount, usage, estCostUSD, guidanceApplied, newGuidanceRule }) {
   const logId = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now()) + Math.random();
   const entry = {
     id: logId,
@@ -2148,14 +2185,15 @@ async function analyzeClaim(title, comments, meta = {}) {
     provider,
     model: settings.model,
     commentsFetched: totalFetched,
-    commentsAnalyzed: selectedComments.length,
+    commentsAnalyzed: analyzedCount,
+    lowCommentCount: result.low_comment_count ?? null, // set only when the floor skipped the LLM call
     topCount: meta.topCount ?? null,       // "Top" pool count at fetch time — persisted so the dashboard shows the real historical split, not the 0 that live state resets to on a later cache-hit reload
     newestCount: meta.newestCount ?? null, // "Newest" pool count at fetch time
     fetchMethod: meta.fetchMethod ?? null, // 'api' (balanced top+newest) or 'dom' (fallback, top-only)
-    promptTokens: outcome.usage.promptTokens,
-    completionTokens: outcome.usage.completionTokens,
-    totalTokens: outcome.usage.totalTokens,
-    estCostUSD: estCostUSD + distillCostUSD,
+    promptTokens: usage.promptTokens,
+    completionTokens: usage.completionTokens,
+    totalTokens: usage.totalTokens,
+    estCostUSD,
     rating: result.rating,
     verdict: result.verdict,
     summary: result.summary,
@@ -2176,11 +2214,11 @@ async function analyzeClaim(title, comments, meta = {}) {
   };
   await logAnalysis(entry);
 
-  result.tokenUsage = outcome.usage;
-  result.estCostUSD = estCostUSD + distillCostUSD;
+  result.tokenUsage = usage;
+  result.estCostUSD = estCostUSD;
   result.logId = logId;
   result.commentsFetched = totalFetched;
-  result.commentsAnalyzed = selectedComments.length;
+  result.commentsAnalyzed = analyzedCount;
   result.guidanceApplied = guidanceApplied;
   result.newGuidanceRule = newGuidanceRule;
 

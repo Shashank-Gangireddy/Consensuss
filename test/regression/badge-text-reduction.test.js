@@ -38,8 +38,8 @@ async function runFullAnalysis(h, resultOverrides = {}) {
   await analyzeP;
 }
 
-test('badge-text-reduction: a consensus-path result shows ONLY "score/10 — verdict" as visible text, with everything else moved to the tooltip', async () => {
-  const h = await loadContent({ videoId: vid('bt1'), title: 'Badge text test' });
+test('badge-text-reduction: a consensus-path result shows ONLY "score/10 — verdict" as visible text, with everything else moved to the tooltip', async (t) => {
+  const h = await loadContent({ t, videoId: vid('bt1'), title: 'Badge text test' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   await runFullAnalysis(h);
 
@@ -56,8 +56,8 @@ test('badge-text-reduction: a consensus-path result shows ONLY "score/10 — ver
   await h.close();
 });
 
-test('badge-text-reduction: a cached result also keeps visible text minimal, with the cache note moved to the tooltip', async () => {
-  const h = await loadContent({ videoId: vid('bt2'), title: 'Cached badge test' });
+test('badge-text-reduction: a cached result also keeps visible text minimal, with the cache note moved to the tooltip', async (t) => {
+  const h = await loadContent({ t, videoId: vid('bt2'), title: 'Cached badge test' });
   await h.tick(10);
   h.resolveMessage('GET_CACHED_ANALYSIS', {
     ok: true,
@@ -75,8 +75,8 @@ test('badge-text-reduction: a cached result also keeps visible text minimal, wit
   await h.close();
 });
 
-test('badge-text-reduction: Insufficient Evidence shows ONLY "Insufficient Evidence" as visible text (no numeric rating, no extra detail)', async () => {
-  const h = await loadContent({ videoId: vid('bt3'), title: 'Insufficient evidence test' });
+test('badge-text-reduction: Insufficient Evidence shows ONLY "Insufficient Evidence" as visible text (no numeric rating, no extra detail)', async (t) => {
+  const h = await loadContent({ t, videoId: vid('bt3'), title: 'Insufficient evidence test' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   await runFullAnalysis(h, { verdict: 'Insufficient Evidence', rating: 4 });
 
@@ -85,8 +85,8 @@ test('badge-text-reduction: Insufficient Evidence shows ONLY "Insufficient Evide
   await h.close();
 });
 
-test('badge-text-reduction: a vibes-path result shows only the lean/authenticity label as visible text', async () => {
-  const h = await loadContent({ videoId: vid('bt4'), title: 'Vibes badge test' });
+test('badge-text-reduction: a vibes-path result shows only the lean/authenticity label as visible text', async (t) => {
+  const h = await loadContent({ t, videoId: vid('bt4'), title: 'Vibes badge test' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   const scrapeP = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
   await h.tick(10);

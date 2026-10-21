@@ -22,7 +22,21 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { after } = require('node:test');
 const { JSDOM } = require('jsdom');
+
+// Every harness that hasn't been closed yet. content.js starts a real 1s
+// navigation poll and a MutationObserver per window; a test that throws
+// before its own cleanup would leave them running and `node --test` would
+// never exit. Two layers make cleanup independent of test success:
+//   1. loadContent({ t }) registers t.after(close) on the test itself, so
+//      the window is torn down when that test ends, pass or fail;
+//   2. a file-level after() hook closes anything still open as a backstop
+//      (e.g. a test that forgot to pass `t`).
+const openHarnesses = new Set();
+after(async () => {
+  await Promise.all([...openHarnesses].map((h) => h.close()));
+});
 
 const ROOT = path.join(__dirname, '..', '..');
 
@@ -92,7 +106,9 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function loadContent({ videoId = vid('init'), title = 'Initial Video Title' } = {}) {
+// Pass the node:test context as `t` so the harness closes itself when the
+// test ends, even if an assertion throws first.
+async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Title' } = {}) {
   // Mirrors YouTube's nesting: the badge observer scopes to the title
   // anchor's parent (#above-the-fold), not document.body, so tests can
   // exercise that container being swapped out wholesale.
@@ -153,7 +169,8 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
   // entry) a tick to settle before tests start asserting.
   await new Promise((r) => setTimeout(r, 10));
 
-  return {
+  let closed = null;
+  const harness = {
     dom,
     window,
     document: window.document,
@@ -239,37 +256,50 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
     async tick(ms = 5) {
       await new Promise((r) => setTimeout(r, ms));
     },
-    // Tears down the jsdom window. MUST be called at the end of every test
-    // that uses this helper: content.js registers a real setInterval
+    // Tears down the jsdom window. Idempotent. Runs automatically at the
+    // end of the test when loadContent() got `t` (and at file end as a
+    // backstop); explicit calls are still fine. content.js registers a real setInterval
     // (the 1s navigation poll) and a MutationObserver against this
     // window's document — left running, they keep the process's event
     // loop alive indefinitely and `node --test` never exits.
-    async close() {
-      // Let any already-queued MutationObserver microtask callbacks AND
-      // the requestAnimationFrame-debounced badge re-check content.js
-      // schedules from them (see content.js's badge re-mount observer)
-      // deliver BEFORE tearing down — closing while either is still
-      // pending makes it fire against a half-torn-down window (jsdom
-      // nulls internal state on close()), which throws a benign but
-      // noisy "Cannot read properties of null" from content.js's own
-      // isWatchPage()/location read inside that stale callback, and
-      // node:test's uncaughtException detection flags it as if it were a
-      // real test failure even though it starts and completes entirely
-      // after the test's own assertions already passed. jsdom's rAF
-      // shim runs on a ~16ms internal timer, so a couple of animation
-      // frames' worth of margin is enough to guarantee it has already
-      // fired.
-      await new Promise((r) => setTimeout(r, 50));
-      try {
-        window.close();
-      } catch {
-        // ignore — see above; window.close() itself can also legitimately
-        // race a final in-flight microtask despite the flush above.
+    close() {
+      if (!closed) {
+        openHarnesses.delete(harness);
+        closed = closeWindow();
       }
+      return closed;
     },
     vid,
     makeCommentsPage,
   };
+
+  async function closeWindow() {
+    // Let any already-queued MutationObserver microtask callbacks AND
+    // the requestAnimationFrame-debounced badge re-check content.js
+    // schedules from them (see content.js's badge re-mount observer)
+    // deliver BEFORE tearing down — closing while either is still
+    // pending makes it fire against a half-torn-down window (jsdom
+    // nulls internal state on close()), which throws a benign but
+    // noisy "Cannot read properties of null" from content.js's own
+    // isWatchPage()/location read inside that stale callback, and
+    // node:test's uncaughtException detection flags it as if it were a
+    // real test failure even though it starts and completes entirely
+    // after the test's own assertions already passed. jsdom's rAF
+    // shim runs on a ~16ms internal timer, so a couple of animation
+    // frames' worth of margin is enough to guarantee it has already
+    // fired.
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      window.close();
+    } catch {
+      // ignore — see above; window.close() itself can also legitimately
+      // race a final in-flight microtask despite the flush above.
+    }
+  }
+
+  openHarnesses.add(harness);
+  if (t && typeof t.after === 'function') t.after(() => harness.close());
+  return harness;
 }
 
 module.exports = { loadContent, vid, makeInitialData, makeCommentsPage };

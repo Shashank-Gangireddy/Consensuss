@@ -62,7 +62,7 @@ test('format-rules: hasUsableRecommendation allows News/Commentary, rejects not-
 
 test('format-rules: validateWithReddit lets a News/Commentary pick past the gate (query-builder call is made)', async () => {
   const { context, storageLocal, setFetch } = loadBackground();
-  await storageLocal.set(SETTINGS);
+  await storageLocal.set({ ...SETTINGS, analysisCache: { abcdefghijk: { ts: 1, result: { video_format: 'News/Commentary', top_recommendation: 'Read the primary source', rating: 6, verdict: 'Mixed', summary: 's' } } } });
   const calls = [];
   setFetch(async (url) => {
     calls.push(String(url));
@@ -71,7 +71,6 @@ test('format-rules: validateWithReddit lets a News/Commentary pick past the gate
   await assert.rejects(
     () => context.validateWithReddit({
       title: 'Big news today', videoId: 'abcdefghijk',
-      ytResult: { video_format: 'News/Commentary', top_recommendation: 'Read the primary source', rating: 6, verdict: 'Mixed', summary: 's' },
     }),
     /Reddit search query/,
   );
@@ -80,13 +79,12 @@ test('format-rules: validateWithReddit lets a News/Commentary pick past the gate
 
 test('format-rules: validateWithReddit still rejects an Explainer pick before any network call', async () => {
   const { context, storageLocal, setFetch } = loadBackground();
-  await storageLocal.set(SETTINGS);
+  await storageLocal.set({ ...SETTINGS, analysisCache: { abcdefghijk: { ts: 1, result: { video_format: 'Explainer/Concept', top_recommendation: 'X' } } } });
   let called = false;
   setFetch(async () => { called = true; throw new Error('should not fetch'); });
   await assert.rejects(
     () => context.validateWithReddit({
       title: 't', videoId: 'abcdefghijk',
-      ytResult: { video_format: 'Explainer/Concept', top_recommendation: 'X' },
     }),
     /No crowd pick/,
   );

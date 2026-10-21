@@ -26,10 +26,10 @@ const { loadContent, vid } = require('../helpers/load-content');
 
 const T30 = 'x'.repeat(30); // dummy continuation tokens (must be >20 chars to pass content.js's own length gate)
 
-test('race: navigating to video B mid-scrape of video A must not attach A\'s comments to B', async () => {
+test('race: navigating to video B mid-scrape of video A must not attach A\'s comments to B', async (t) => {
   const videoA = vid('a1');
   const videoB = vid('b1');
-  const h = await loadContent({ videoId: videoA, title: 'Video A Title' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A Title' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   // Kick off a scrape for video A via the real message path.
@@ -65,10 +65,10 @@ test('race: navigating to video B mid-scrape of video A must not attach A\'s com
   await h.close();
 });
 
-test('race: navigating to video B mid-analysis (LLM call) of video A must not attach A\'s comments/result to B', async () => {
+test('race: navigating to video B mid-analysis (LLM call) of video A must not attach A\'s comments/result to B', async (t) => {
   const videoA = vid('a2');
   const videoB = vid('b2');
-  const h = await loadContent({ videoId: videoA, title: 'Video A Title' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A Title' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   // Scrape completes cleanly for video A first (no race here).
@@ -103,13 +103,13 @@ test('race: navigating to video B mid-analysis (LLM call) of video A must not at
   await h.close();
 });
 
-test('race: navigating away and back to the SAME video id mid-scrape must not resurrect the first run\'s comments', async () => {
+test('race: navigating away and back to the SAME video id mid-scrape must not resurrect the first run\'s comments', async (t) => {
   // This is the edge case a naive `state.videoId === vid` check misses:
   // videoId is IDENTICAL across the revisit, but state itself was fully
   // reset in between (stateGeneration is what actually changed).
   const videoA = vid('same1');
   const videoOther = vid('other1');
-  const h = await loadContent({ videoId: videoA, title: 'Video A Title' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A Title' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const scrapePromise = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
@@ -137,11 +137,11 @@ test('race: navigating away and back to the SAME video id mid-scrape must not re
   await h.close();
 });
 
-test('race: rapid A -> B -> C navigation — a stale A-generation callback resolving after C is active must not write anywhere', async () => {
+test('race: rapid A -> B -> C navigation — a stale A-generation callback resolving after C is active must not write anywhere', async (t) => {
   const videoA = vid('rapa');
   const videoB = vid('rapb');
   const videoC = vid('rapc');
-  const h = await loadContent({ videoId: videoA, title: 'Video A' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const scrapePromise = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
@@ -166,9 +166,9 @@ test('race: rapid A -> B -> C navigation — a stale A-generation callback resol
   await h.close();
 });
 
-test('sanity: a scrape that completes BEFORE any navigation succeeds normally and populates the right video\'s state', async () => {
+test('sanity: a scrape that completes BEFORE any navigation succeeds normally and populates the right video\'s state', async (t) => {
   const videoA = vid('sane1');
-  const h = await loadContent({ videoId: videoA, title: 'Video A' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const scrapePromise = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
@@ -183,7 +183,7 @@ test('sanity: a scrape that completes BEFORE any navigation succeeds normally an
   await h.close();
 });
 
-test('single-flight: a second trigger (e.g. popup ANALYZE) arriving while a scrape/analysis for the SAME video is already in flight is rejected, not run concurrently', async () => {
+test('single-flight: a second trigger (e.g. popup ANALYZE) arriving while a scrape/analysis for the SAME video is already in flight is rejected, not run concurrently', async (t) => {
   // This is a DIFFERENT race than the cross-video one above: same video,
   // same stateGeneration — two independent message handlers
   // (SCRAPE_COMMENTS/ANALYZE/REDO_WITH_NOTE) could each pass the
@@ -193,7 +193,7 @@ test('single-flight: a second trigger (e.g. popup ANALYZE) arriving while a scra
   // ANALYZE/SCRAPE_COMMENTS/REDO_WITH_NOTE message handlers (driven by
   // the popup and dashboard) did not.
   const videoA = vid('sf1');
-  const h = await loadContent({ videoId: videoA, title: 'Single Flight Test' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Single Flight Test' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const first = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
@@ -216,12 +216,12 @@ test('single-flight: a second trigger (e.g. popup ANALYZE) arriving while a scra
   await h.close();
 });
 
-test('race: GET_CACHED_ANALYSIS resolving after navigating away and back to the same video id must not apply a stale cache hit', async () => {
+test('race: GET_CACHED_ANALYSIS resolving after navigating away and back to the same video id must not apply a stale cache hit', async (t) => {
   // Mirrors tryLoadFromCache()'s own in-code rationale: videoId equality
   // alone is not enough once state can be reset-then-revisited with the
   // same id; stateGeneration must also match.
   const videoA = vid('cache1');
-  const h = await loadContent({ videoId: videoA, title: 'Video A' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A' });
 
   // GET_CACHED_ANALYSIS is fired automatically by checkForNavigation() on
   // load; it's the first (and only, so far) pending message of that type.
@@ -245,7 +245,7 @@ test('race: GET_CACHED_ANALYSIS resolving after navigating away and back to the 
   await h.close();
 });
 
-test('refresh+reanalyze+switch: re-analyzing a video after a page refresh (long scrape+LLM chain from empty comments), then switching away mid-flight, must not let the stale re-analysis clobber the new video', async () => {
+test('refresh+reanalyze+switch: re-analyzing a video after a page refresh (long scrape+LLM chain from empty comments), then switching away mid-flight, must not let the stale re-analysis clobber the new video', async (t) => {
   // User-reported path, distinct from the ones above: "Analyse video A,
   // post analysis refresh the page to see if the cached fills the card on
   // the already analysed video. Navigate to video B, analyse."
@@ -271,7 +271,7 @@ test('refresh+reanalyze+switch: re-analyzing a video after a page refresh (long 
   // needed to model it faithfully — the harness IS the post-refresh state.
   const videoA = vid('rfA1');
   const videoB = vid('rfB1');
-  const h = await loadContent({ videoId: videoA, title: 'Video A Title' });
+  const h = await loadContent({ t, videoId: videoA, title: 'Video A Title' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   // Re-analyzing A post-refresh: comments are empty, so this is the full
@@ -356,8 +356,8 @@ async function drainScrape(h, label) {
   await h.tick(10);
 }
 
-test('single-flight: badge click + popup ANALYZE + dashboard REDO at once send exactly ONE ANALYZE_CLAIM', async () => {
-  const h = await loadContent({ videoId: vid('sfx1'), title: 'Triple Trigger' });
+test('single-flight: badge click + popup ANALYZE + dashboard REDO at once send exactly ONE ANALYZE_CLAIM', async (t) => {
+  const h = await loadContent({ t, videoId: vid('sfx1'), title: 'Triple Trigger' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const click = h.trustedBadgeClick();
@@ -378,8 +378,8 @@ test('single-flight: badge click + popup ANALYZE + dashboard REDO at once send e
   await h.close();
 });
 
-test('single-flight: navigating mid-run releases the lock so the new video can be analyzed immediately', async () => {
-  const h = await loadContent({ videoId: vid('sfn1'), title: 'Lock A' });
+test('single-flight: navigating mid-run releases the lock so the new video can be analyzed immediately', async (t) => {
+  const h = await loadContent({ t, videoId: vid('sfn1'), title: 'Lock A' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const runA = h.sendRuntimeMessage({ type: 'ANALYZE' });
@@ -409,8 +409,8 @@ test('single-flight: navigating mid-run releases the lock so the new video can b
   await h.close();
 });
 
-test('single-flight: a scrape that throws a non-stale error ends in status "error" and releases the lock', async () => {
-  const h = await loadContent({ videoId: vid('sfe1'), title: 'Scrape Error' });
+test('single-flight: a scrape that throws a non-stale error ends in status "error" and releases the lock', async (t) => {
+  const h = await loadContent({ t, videoId: vid('sfe1'), title: 'Scrape Error' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   const realScrollTo = h.window.scrollTo;
   h.window.scrollTo = () => { throw new Error('DOM fallback exploded'); };
@@ -437,8 +437,8 @@ test('single-flight: a scrape that throws a non-stale error ends in status "erro
   await h.close();
 });
 
-test('scrape progress: state.comments is never a sparse placeholder array; progress lives in progressCount', async () => {
-  const h = await loadContent({ videoId: vid('sfp1'), title: 'Progress' });
+test('scrape progress: state.comments is never a sparse placeholder array; progress lives in progressCount', async (t) => {
+  const h = await loadContent({ t, videoId: vid('sfp1'), title: 'Progress' });
   h.seedYtContext({ topToken: T30, newestToken: T30 });
 
   const run = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });

@@ -18,8 +18,8 @@ function spyTimers(window) {
   return calls;
 }
 
-test('title-retry: ten polls on one video schedule no more than one 8-timer chain', async () => {
-  const h = await loadContent({ videoId: vid('tr1'), title: 'Title Retry' });
+test('title-retry: ten polls on one video schedule no more than one 8-timer chain', async (t) => {
+  const h = await loadContent({ t, videoId: vid('tr1'), title: 'Title Retry' });
   await h.tick(3500); // initial chain fully played out
   const calls = spyTimers(h.window);
 
@@ -33,8 +33,8 @@ test('title-retry: ten polls on one video schedule no more than one 8-timer chai
   await h.close();
 });
 
-test('title-retry: navigating to a new video starts a new chain that confirms the new title', async () => {
-  const h = await loadContent({ videoId: vid('tr2'), title: 'First Title' });
+test('title-retry: navigating to a new video starts a new chain that confirms the new title', async (t) => {
+  const h = await loadContent({ t, videoId: vid('tr2'), title: 'First Title' });
   await h.tick(20);
   const calls = spyTimers(h.window);
 

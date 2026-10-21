@@ -86,7 +86,7 @@ test('video-id-cache-collision: an 11-char string that happens to be a JS specia
   // passes YOUTUBE_VIDEO_ID_RE by design (the regex is purely a length +
   // charset check, not a semantic YouTube-ID check). This test documents
   // that outcome AND verifies it's harmless: background.js's cache/cooldown
-  // stores are either a Map (recentAnalysisAt — immune to prototype
+  // stores are either own-property-checked (rate limiter in storage.session — immune to prototype
   // pollution entirely) or a plain object populated via chrome.storage.local
   // whose property assignment (store[videoId] = ...) shadows the inherited
   // Object.prototype member as an own property without ever touching the

@@ -9,8 +9,8 @@ const { loadContent, vid } = require('../helpers/load-content');
 
 const T30 = 'x'.repeat(30);
 
-test('dom-fallback: scroll position is restored to where the user was, once, instantly, with no polling', async () => {
-  const h = await loadContent({ videoId: vid('scr1'), title: 'Scroll Restore' });
+test('dom-fallback: scroll position is restored to where the user was, once, instantly, with no polling', async (t) => {
+  const h = await loadContent({ t, videoId: vid('scr1'), title: 'Scroll Restore' });
   try {
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   const { window, document } = h;

@@ -438,6 +438,9 @@ function toCSV() {
       else if (c === 'criticalFlagNote') v = h.criticalFlag ? (h.criticalFlag.note || h.criticalFlag.rule || '') : '';
       else if (c === 'guidanceEnforcementOriginalRating') v = h.guidanceEnforcement ? h.guidanceEnforcement.originalRating : '';
       else if (c === 'guidanceEnforcementRules') v = h.guidanceEnforcement ? (h.guidanceEnforcement.unresolvedRules || []).map(u => u.rule).join(' | ') : '';
+      // Insufficient Evidence means "no rating"; legacy entries may still
+      // carry a stored number from before that rule, so blank it here too.
+      else if (c === 'rating') v = (h.rating == null || h.verdict === 'Insufficient Evidence') ? '' : h.rating;
       else v = h[c];
       if (v == null) v = '';
       v = String(v).replace(/"/g, '""');

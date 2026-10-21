@@ -183,6 +183,18 @@ test('insufficient-floor: dashboard renders no N/10 for null ratings, stats have
   assert.equal(lowRow.split(',')[ratingIdx], '');
 });
 
+test('insufficient-floor: CSV rating cell is empty for a legacy Insufficient Evidence entry that stored a number', async () => {
+  const history = [
+    { id: 'b', ts: 2, title: 'Old', videoId: 'bbbbbbbbbbb', rating: 5, verdict: 'Insufficient Evidence', summary: 's', totalTokens: 10, estCostUSD: 0.001 },
+    { id: 'c', ts: 3, title: 'Real', videoId: 'ccccccccccc', rating: 8, verdict: 'Confirmed', summary: 's', totalTokens: 10, estCostUSD: 0.001 },
+  ];
+  const { window } = await loadDashboard({ history });
+  const csv = window.toCSV().split('\n');
+  const ratingIdx = csv[0].split(',').indexOf('rating');
+  assert.equal(csv.find((l) => l.includes('Old')).split(',')[ratingIdx], '');
+  assert.equal(csv.find((l) => l.includes('Real')).split(',')[ratingIdx], '8');
+});
+
 test('insufficient-floor: on-page badge shows "Insufficient Evidence" (no N/10) and the quip in its tooltip', async (t) => {
   const h = await loadContent({ t, videoId: vid('ie1'), title: 'Quiet video' });
   h.seedYtContext({ topToken: 'x'.repeat(30), newestToken: 'x'.repeat(30) });

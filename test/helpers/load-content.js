@@ -93,8 +93,13 @@ function deferred() {
 }
 
 async function loadContent({ videoId = vid('init'), title = 'Initial Video Title' } = {}) {
+  // Mirrors YouTube's nesting: the badge observer scopes to the title
+  // anchor's parent (#above-the-fold), not document.body, so tests can
+  // exercise that container being swapped out wholesale.
   const html = `<!doctype html><html><body>
-    <div id="title"><h1><yt-formatted-string>${title}</yt-formatted-string></h1></div>
+    <ytd-watch-metadata><div id="above-the-fold">
+      <div id="title"><h1><yt-formatted-string>${title}</yt-formatted-string></h1></div>
+    </div></ytd-watch-metadata>
   </body></html>`;
   const dom = new JSDOM(html, {
     url: `https://www.youtube.com/watch?v=${videoId}`,

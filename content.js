@@ -1085,6 +1085,7 @@
       state.cacheChecked = true;
       tryLoadFromCache(vid);
     }
+    ensureObserverScope();
   }
 
   document.addEventListener('yt-navigate-finish', checkForNavigation);
@@ -1154,25 +1155,28 @@
     return document.body; // fallback before the title area exists yet
   }
 
-  let currentObserverScope = findObserverScope();
+  let currentObserverScope = null;
   const mo = new MutationObserver(() => {
     if (isWatchPage() && !document.getElementById('ycr-badge')) {
       updateBadge();
     }
-    // Re-scope if the title area appeared/moved since we last attached
-    // (e.g. we started on document.body before the metadata container
-    // existed, or YouTube swapped in a whole new container node — in
-    // which case our old observed node may now be a detached orphan that
-    // will never fire again, so this re-check must happen on every
-    // invocation, not just once).
-    const desiredScope = findObserverScope();
-    if (desiredScope !== currentObserverScope) {
-      currentObserverScope = desiredScope;
-      mo.disconnect();
-      mo.observe(currentObserverScope, { childList: true, subtree: true });
-    }
+    ensureObserverScope();
   });
-  mo.observe(currentObserverScope, { childList: true, subtree: true });
+
+  // Re-attach the observer when the title area appeared/moved since we last
+  // attached (we started on document.body before the metadata container
+  // existed, or YouTube swapped in a whole new container node). A detached
+  // observed node never fires again, so this cannot rely on the observer's
+  // own callback alone: checkForNavigation() (YouTube's navigate events and
+  // the 1s poll) calls it too. Cost: one querySelector walk + a compare.
+  function ensureObserverScope() {
+    const desiredScope = findObserverScope();
+    if (desiredScope === currentObserverScope) return;
+    currentObserverScope = desiredScope;
+    mo.disconnect();
+    mo.observe(currentObserverScope, { childList: true, subtree: true });
+  }
+  ensureObserverScope();
 
   checkForNavigation();
 

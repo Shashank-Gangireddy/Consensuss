@@ -686,18 +686,19 @@ function extractJson(text, label = 'model') {
   }
 }
 
-// One output ceiling for every provider and every call (claim/vibes
-// analysis, guidance distillation, Reddit query-builder and synthesis), so
-// switching provider never changes how much a single answer can cost or
-// whether a long JSON object gets cut off. The per-provider truncation
-// checks (finish_reason/stop_reason/finishReason) still catch a cutoff.
-const MAX_OUTPUT_TOKENS = 4096;
+// Only Anthropic gets an output-token cap, because max_tokens is a REQUIRED
+// parameter on its Messages API. OpenAI and Gemini deliberately send none:
+// on reasoning/thinking models (OpenAI o-series/gpt-5, Gemini 2.5/3)
+// max_completion_tokens / maxOutputTokens also count the hidden
+// reasoning/thinking tokens, so a fixed ceiling can turn a working analysis
+// into a truncated MAX_TOKENS failure, and a large ceiling 400s on older
+// non-reasoning OpenAI models with lower output limits. The per-provider
+// truncation checks (finish_reason/stop_reason/finishReason) still catch a
+// cutoff explicitly.
+const ANTHROPIC_MAX_TOKENS = 4096;
 
 async function callOpenAI({ apiKey, model }, system, user) {
-  // Chat Completions. max_completion_tokens is the current parameter
-  // (max_tokens is deprecated and rejected by o-series models); if a model
-  // rejects it with a 400 naming the parameter, retry once with max_tokens.
-  const send = (limitParam) => fetch('https://api.openai.com/v1/chat/completions', {
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -710,20 +711,10 @@ async function callOpenAI({ apiKey, model }, system, user) {
         { role: 'user', content: user }
       ],
       temperature: 0.2,
-      response_format: { type: 'json_object' },
-      [limitParam]: MAX_OUTPUT_TOKENS
+      response_format: { type: 'json_object' }
     })
   });
-  let res = await send('max_completion_tokens');
-  if (!res.ok) {
-    const errText = await res.text();
-    if (res.status === 400 && /max_completion_tokens/.test(errText)) {
-      res = await send('max_tokens');
-      if (!res.ok) throw new Error(`OpenAI API error ${res.status}: ${await res.text()}`);
-    } else {
-      throw new Error(`OpenAI API error ${res.status}: ${errText}`);
-    }
-  }
+  if (!res.ok) throw new Error(`OpenAI API error ${res.status}: ${await res.text()}`);
   const data = await res.json();
   const choice = data.choices?.[0];
   // finish_reason 'length' means max_tokens cut the response off mid-JSON —
@@ -767,7 +758,7 @@ async function callAnthropic({ apiKey, model }, system, user) {
       // it was a token-budget problem. Raised to give headroom; the
       // stop_reason==='max_tokens' check below still catches it explicitly
       // if a response is ever long enough to hit even this ceiling.
-      max_tokens: MAX_OUTPUT_TOKENS,
+      max_tokens: ANTHROPIC_MAX_TOKENS,
       system,
       messages: [{ role: 'user', content: user }]
     })
@@ -827,7 +818,7 @@ async function callGemini({ apiKey, model }, system, user) {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: { temperature: 0.2, responseMimeType: 'application/json', maxOutputTokens: MAX_OUTPUT_TOKENS }
+        generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }
       })
     }
   );

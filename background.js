@@ -706,24 +706,65 @@ function extractJson(text, label = 'model') {
 // cutoff explicitly.
 const ANTHROPIC_MAX_TOKENS = 4096;
 
+// OpenAI reasoning models reject any temperature other than the default (1)
+// with a 400. Known families: the o-series (o1, o3, o4-mini, ...) and the
+// gpt-5 family. Omitting temperature there is harmless; for other models we
+// keep 0.2 for steadier JSON output. This list is a first line of defence
+// only: callOpenAI also retries once without temperature when a 400 names
+// it as the offending param, so a new reasoning model does not need a code
+// change here to work.
+function isOpenAIReasoningModel(model) {
+  const id = String(model || '').toLowerCase();
+  return /^o\d/.test(id) || id.startsWith('gpt-5');
+}
+
+// Returns the structured `error.param` from an OpenAI error body, or null
+// when the body is not JSON or carries no param. We key the retry off this
+// field, not the human-readable message, which OpenAI can reword.
+function openAIErrorParam(bodyText) {
+  try {
+    const param = JSON.parse(bodyText)?.error?.param;
+    return typeof param === 'string' ? param : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function callOpenAI({ apiKey, model }, system, user) {
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
+  const send = (withTemperature) => {
+    const body = {
       model,
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user }
       ],
-      temperature: 0.2,
       response_format: { type: 'json_object' }
-    })
-  });
-  if (!res.ok) throw new Error(`OpenAI API error ${res.status}: ${await res.text()}`);
+    };
+    if (withTemperature) body.temperature = 0.2;
+    return fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(body)
+    });
+  };
+
+  const sendTemperature = !isOpenAIReasoningModel(model);
+  let res = await send(sendTemperature);
+  if (!res.ok) {
+    const errText = await res.text();
+    // Safety net for reasoning models not covered by the name check: one
+    // retry without temperature, only when OpenAI's structured error says
+    // temperature was the problem. Any other failure, including a second
+    // 400 on the retry, is surfaced as-is.
+    if (!(sendTemperature && res.status === 400 && openAIErrorParam(errText) === 'temperature')) {
+      throw new Error(`OpenAI API error ${res.status}: ${errText}`);
+    }
+    res = await send(false);
+    if (!res.ok) throw new Error(`OpenAI API error ${res.status}: ${await res.text()}`);
+  }
   const data = await res.json();
   const choice = data.choices?.[0];
   // finish_reason 'length' means max_tokens cut the response off mid-JSON —

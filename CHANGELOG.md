@@ -59,6 +59,11 @@ together with 3.9.1, which was never pushed on its own.
 - Anthropic's required output limit is now a named constant (4096). OpenAI
   and Gemini stay uncapped on purpose: their limits count reasoning or
   thinking tokens, and a cap broke thinking models during review.
+- OpenAI reasoning models (o1, o3, o4-mini, gpt-5 and similar) work again.
+  They only accept the default temperature, so it is no longer sent for
+  those model IDs. If another model rejects the temperature with a 400
+  that names `temperature` as the bad parameter, the request is retried
+  once without it. Other errors are not retried.
 - `minimum_chrome_version` set to 102 (needed for `storage.session`).
 
 **Tests**

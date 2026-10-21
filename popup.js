@@ -25,13 +25,8 @@ const FORMAT_LABELS = {
 };
 const DEFAULT_FORMAT_LABEL = { support: 'Supporting comments say', contra: 'Contradicting comments say', recTitle: 'Crowd note' };
 
-// Formats where the model is actually asked to look for a crowd pick/fix/tip
-// (per the PART 2 prompt rules in background.js) — for the others,
-// top_recommendation is null BY DESIGN ("not applicable"), so we shouldn't
-// show a "no consensus found" line that implies something's missing.
-const FORMATS_WITH_RECOMMENDATION = new Set([
-  'Comparison', 'List/Roundup', 'Review', 'Bug Fix / Patch / Troubleshooting', 'Tutorial/Howto', 'Advice/Opinion'
-]);
+// Recommendation eligibility (CONSENSUS_FORMATS / hasUsableRecommendation)
+// comes from formats.js, loaded before this file in popup.html.
 
 // Reddit validation state (consensus path) lives here in popup.js, separate
 // from the content-script `state` object rendered below — every
@@ -184,12 +179,12 @@ function renderConsensusResult(state) {
   $('supportLabel').textContent = labels.support;
   $('contraLabel').textContent = labels.contra;
 
-  if (r.top_recommendation) {
+  if (hasUsableRecommendation(r)) {
     $('recommendationLabel').textContent = labels.recTitle;
     $('recommendationText').textContent = r.top_recommendation;
     $('recommendationText').classList.remove('muted-italic');
     $('recommendationBox').classList.remove('hidden');
-  } else if (FORMATS_WITH_RECOMMENDATION.has(r.video_format)) {
+  } else if (CONSENSUS_FORMATS.RECOMMENDATION_EXPECTED.has(r.video_format)) {
     // Explicitly distinguish "the model looked and found no clear
     // consensus" from a bug/empty state — otherwise the box just
     // vanishing with no explanation looks broken.
@@ -223,16 +218,9 @@ function renderConsensusResult(state) {
   // than show a CTA with no real action behind it. Hide it while busy too,
   // so a rapid double click can't fire two concurrent (paid) validations.
   //
-  // Gated the SAME way the crowd-pick box above is (top_recommendation
-  // present AND video_format is one FORMATS_WITH_RECOMMENDATION actually
-  // asks the model to fill in) — not just a truthy top_recommendation
-  // check. Some video_formats (Explainer/Concept, Outcome/Result Claim,
-  // News/Commentary, etc.) are BY DESIGN never supposed to have a
-  // top_recommendation; if the model disobeys that and returns one anyway,
-  // the crowd-pick box correctly stays hidden (see above), but a bare
-  // truthy check here would still show the Reddit button with nothing
-  // legitimate backing it — exactly the "CTA with no real trigger" bug.
-  const hasRecommendation = !!r.top_recommendation && FORMATS_WITH_RECOMMENDATION.has(r.video_format);
+  // Gated by the same hasUsableRecommendation() rule as the crowd-pick box
+  // above and background.js's validateWithReddit gate (formats.js).
+  const hasRecommendation = hasUsableRecommendation(r);
   const redditBusy = redditState.status === 'validating';
 
   if (hasRecommendation) {

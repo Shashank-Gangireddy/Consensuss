@@ -111,7 +111,7 @@ test('escapeHtml source-level check: encodes all five HTML-significant character
 });
 
 test('dangerous-sink-static-scan: no source file uses eval, Function(), document.write, or insertAdjacentHTML on unescaped input', () => {
-  for (const file of ['background.js', 'content.js', 'popup.js', 'dashboard.js', 'options.js', 'page-bridge.js']) {
+  for (const file of ['background.js', 'content.js', 'popup.js', 'dashboard.js', 'options.js', 'page-bridge.js', 'formats.js']) {
     const src = fs.readFileSync(path.join(ROOT, file), 'utf8');
     assert.doesNotMatch(src, /\beval\s*\(/, `${file} must not call eval()`);
     assert.doesNotMatch(src, /new Function\s*\(/, `${file} must not construct Function() dynamically`);

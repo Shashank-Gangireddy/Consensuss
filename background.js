@@ -1,5 +1,7 @@
 // background.js — service worker: owns settings + calls the chosen LLM provider + logs usage/cost.
 
+importScripts('formats.js'); // CONSENSUS_FORMATS + hasUsableRecommendation (shared with popup.js)
+
 // USD per 1,000,000 tokens. Only used to estimate cost on the dashboard —
 // independent of any hardcoded model default (there isn't one; the user
 // must pick a model in Options, see getSettings()/requireModel() below).
@@ -774,18 +776,6 @@ async function callGemini({ apiKey, model }, system, user) {
 
 const REDDIT_SEARCH_URL = 'https://www.reddit.com/search.json';
 
-// Video formats the PART 2 prompt above actually instructs the model to
-// fill top_recommendation in for (see the per-format rules starting
-// "video_format = ..." earlier in this file) — every other format is
-// explicitly told top_recommendation = null "(not applicable)". Mirrors
-// popup.js's FORMATS_WITH_RECOMMENDATION exactly; kept as a separate
-// constant here (background.js and popup.js run in different script
-// contexts with no shared module system) rather than a single source of
-// truth — if the prompt's format list changes, update both.
-const FORMATS_WITH_RECOMMENDATION = new Set([
-  'Comparison', 'List/Roundup', 'Review', 'Bug Fix / Patch / Troubleshooting', 'Tutorial/Howto', 'Advice/Opinion'
-]);
-
 const REDDIT_MAX_THREADS = 3;
 const REDDIT_COMMENTS_PER_THREAD = 12;
 const REDDIT_MAX_COMMENT_CHARS = 260;
@@ -1408,24 +1398,12 @@ async function validateWithReddit(meta) {
   const { title, ytResult } = meta;
   if (!ytResult) throw new Error('No existing analysis to validate — rate the claim first.');
 
-  // Defense-in-depth: the popup already hides the "Check against Reddit"
-  // button unless ytResult.top_recommendation exists AND video_format is
-  // one the model is actually asked to fill it in for (see popup.js —
-  // hasRecommendation / FORMATS_WITH_RECOMMENDATION), since with no crowd
-  // pick there's nothing specific to search for or corroborate. That's a
-  // UI-layer gate only though — a stray/replayed VALIDATE_WITH_REDDIT
-  // message, OR the model disobeying its own "top_recommendation = null,
-  // not applicable" instruction for an ineligible format, would otherwise
-  // still slip through and burn a paid query-builder LLM call with nothing
-  // legitimate to anchor the search on. Enforce the same two-part rule
-  // here, server-side. Checked before the cooldown below since this is a
-  // structural input problem, not a rate-limiting concern — it shouldn't
-  // consume a cooldown slot.
-  const hasUsableRecommendation =
-    ytResult.top_recommendation &&
-    String(ytResult.top_recommendation).trim() &&
-    FORMATS_WITH_RECOMMENDATION.has(ytResult.video_format);
-  if (!hasUsableRecommendation) {
+  // Defense-in-depth: the popup hides the "Check against Reddit" button
+  // unless hasUsableRecommendation() (formats.js) holds; enforce the same
+  // rule here so a stray/replayed message can't burn a paid query-builder
+  // call with nothing to anchor the search on. Checked before the cooldown
+  // since this is an input problem, not rate limiting.
+  if (!hasUsableRecommendation(ytResult)) {
     throw new Error('No crowd pick to check — Reddit validation requires a top_recommendation from the existing analysis.');
   }
 

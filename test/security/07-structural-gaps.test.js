@@ -15,7 +15,7 @@ const ROOT = path.join(__dirname, '..', '..');
 function readSource(file) {
   return fs.readFileSync(path.join(ROOT, file), 'utf8');
 }
-const ALL_FILES = ['background.js', 'content.js', 'popup.js', 'options.js', 'dashboard.js', 'page-bridge.js'];
+const ALL_FILES = ['background.js', 'content.js', 'popup.js', 'options.js', 'dashboard.js', 'page-bridge.js', 'formats.js'];
 
 test('key-never-in-error-reports: no source file contains any telemetry/crash-reporting/analytics endpoint at all', () => {
   // If a telemetry feature is ever added, this test must be updated

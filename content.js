@@ -118,7 +118,33 @@
   function resetState() {
     state = freshState();
     stateGeneration++;
+    // Navigation releases the single-flight lock: the old generation's run
+    // (if any) aborts on its next assertFresh(), and the new video must be
+    // analyzable immediately rather than waiting for that unwind.
+    inFlight = null;
     return state;
+  }
+
+  // ---------------------------------------------------------------------
+  // Single-flight lock shared by the badge click and every message handler
+  // that scrapes/analyzes (SCRAPE_COMMENTS, ANALYZE, REDO_WITH_NOTE). One
+  // run per generation; released in `finally` (success or error) and by
+  // resetState() on navigation. Returns null if a run is already in flight
+  // for this generation — callers report "already in progress".
+  // ---------------------------------------------------------------------
+  let inFlight = null; // { gen, promise }
+  function runExclusive(fn) {
+    if (inFlight && inFlight.gen === stateGeneration) return null;
+    const gen = stateGeneration;
+    const promise = (async () => {
+      try {
+        return await fn(gen);
+      } finally {
+        if (inFlight && inFlight.promise === promise) inFlight = null;
+      }
+    })();
+    inFlight = { gen, promise };
+    return promise;
   }
 
   function freshState() {
@@ -127,6 +153,7 @@
       title: '',
       url: location.href,
       comments: [],
+      progressCount: 0, // live "comments read so far" count shown on the badge while scraping
       topCount: 0,    // how many of `comments` came from the "Top" (like-ranked) pool
       newestCount: 0, // how many came from the "Newest" (chronological) pool
       status: 'idle', // idle | scraping | analyzing | done | error
@@ -652,20 +679,24 @@
 
   async function scrapeComments(targetPerPool = 40, gen = stateGeneration) {
     const isStale = () => stateGeneration !== gen;
+    try {
+      return await scrapeCommentsInner(targetPerPool, gen, isStale);
+    } catch (err) {
+      // A non-stale failure must not leave the badge stuck on "scraping".
+      if (!(err instanceof StaleAbortError) && !isStale()) {
+        state.status = 'error';
+        state.error = String((err && err.message) || err);
+        updateBadge();
+      }
+      throw err;
+    }
+  }
 
+  async function scrapeCommentsInner(targetPerPool, gen, isStale) {
     assertFresh(gen);
     state.status = 'scraping';
     state.comments = [];
-    // Reset here too (not just in resetState()) — badgeProgressText is a
-    // module-level variable OUTSIDE `state` (see its own declaration
-    // comment), so it isn't cleared by state = freshState(). Without this,
-    // a stale "Reading comments… (137)" string from an abandoned scrape of
-    // a PREVIOUS video could still be showing when a fresh scrape for the
-    // CURRENT video starts, until/unless the DOM-scroll fallback path
-    // happens to overwrite it — the API path (the common case) never
-    // touches badgeProgressText at all, so it could otherwise persist for
-    // the entire scrape.
-    badgeProgressText = '';
+    state.progressCount = 0;
     updateBadge();
 
     // Grab page context once and reuse it for both free metadata (category/
@@ -690,7 +721,7 @@
       if (!ctx) throw new Error('No page context available');
       const { comments, topCount, newestCount, totalCommentCount } = await fetchBalancedCommentsViaApi(targetPerPool, ctx, (topN, newestN) => {
         if (isStale()) return; // don't paint progress onto a different video's badge
-        state.comments = new Array(topN + newestN); // progress only; real array set below
+        state.progressCount = topN + newestN;
         updateBadge();
       }, isStale);
       assertFresh(gen);
@@ -706,57 +737,30 @@
       // DOM-scroll fallback can only read whatever sort order the page is
       // currently displaying (usually "Top") — no balanced dual-pool fetch
       // possible here, so this stays a single pool, same as before.
-      const comments = await fetchCommentsViaDomScroll(targetPerPool * 2, count => {
-        if (isStale()) return;
-        badgeProgressText = `Reading comments… (${count})`;
-        updateBadge();
-      }, isStale);
+      // The fallback scrolls deep into the comments; put the user back
+      // exactly where they were, instantly. Skipped if they navigated
+      // meanwhile (the new video owns the scroll position).
+      const startY = window.scrollY;
+      let comments;
+      try {
+        comments = await fetchCommentsViaDomScroll(targetPerPool * 2, count => {
+          if (isStale()) return;
+          state.progressCount = count;
+          updateBadge();
+        }, isStale);
+      } finally {
+        if (!isStale()) window.scrollTo({ top: startY, behavior: 'instant' });
+      }
       assertFresh(gen);
       state.comments = comments.map(c => ({ ...c, pool: 'top' }));
       state.topCount = state.comments.length;
       state.newestCount = 0;
       state.fetchMethod = 'dom';
-      await scrollBackToVideo();
-      assertFresh(gen);
     }
 
     state.status = 'idle';
     updateBadge();
     return state.comments;
-  }
-
-  // Scrolls back to the video player after the DOM-scroll comment fallback
-  // has scrolled deep down the page. A plain scrollIntoView({behavior:
-  // 'smooth'}) can silently fail to actually reach the target: YouTube's
-  // comment thumbnails/avatars keep loading and reflowing content for a
-  // beat after the scroll loop ends, and CSS scroll-anchoring (or a
-  // backgrounded/throttled tab) can fight or truncate the smooth animation
-  // so it stops partway and never gets corrected. This is now
-  // self-verifying instead of fire-and-forget: it kicks off the smooth
-  // scroll, polls scrollY, and if it hasn't actually landed near the top
-  // within SCROLL_BACK_TIMEOUT_MS, forces an instant scrollTo(0) as a
-  // guaranteed fallback rather than leaving the page stranded mid-page.
-  const SCROLL_BACK_TIMEOUT_MS = 2000;
-  const SCROLL_BACK_POLL_MS = 100;
-  const SCROLL_BACK_LANDED_THRESHOLD_PX = 40;
-
-  async function scrollBackToVideo() {
-    const player = document.querySelector('#player') || document.querySelector('ytd-player');
-    if (player) {
-      player.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-
-    const deadline = Date.now() + SCROLL_BACK_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await sleep(SCROLL_BACK_POLL_MS);
-      if (window.scrollY <= SCROLL_BACK_LANDED_THRESHOLD_PX) return; // reached the top — done
-    }
-
-    // Smooth scroll never actually landed within the timeout — force it
-    // rather than leaving the page stranded wherever the scroll loop left it.
-    window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
   // ---------------------------------------------------------------------
@@ -829,7 +833,6 @@
   }
 
   // ---- Badge UI ----
-  let badgeProgressText = '';
 
   function removeBadge() {
     const el = document.getElementById('ycr-badge');
@@ -892,7 +895,7 @@
     let title = badge.title; // preserved unless a branch below sets it explicitly
     if (state.status === 'scraping') {
       className += ' ycr-loading';
-      textContent = badgeProgressText || `Reading comments… (${state.comments.length})`;
+      textContent = `Reading comments… (${state.progressCount})`;
     } else if (state.status === 'analyzing') {
       className += ' ycr-loading';
       textContent = 'Rating claim…';
@@ -967,29 +970,24 @@
     // for any event created via dispatchEvent()/click() from JS, and can't
     // be spoofed by the dispatching script.
     if (event && event.isTrusted === false) return;
-    if (state.status === 'scraping' || state.status === 'analyzing') return;
     if (state.status === 'error') {
       alert('Consensus error: ' + state.error);
       return;
     }
-    // Capture the generation ONCE for this whole click-to-result flow and
-    // pass it through both calls explicitly, rather than letting each call
-    // independently default to "whatever's current when it starts" — if
-    // navigation happens between the scrape finishing and the analysis
-    // starting, this flow must abort as a whole, not silently re-target
-    // itself onto whatever video happens to be active by the time
-    // runAnalysis() is reached.
-    const gen = stateGeneration;
-    try {
+    // One generation for the whole click-to-result flow (see runExclusive):
+    // navigation between scrape and analysis aborts it as a whole.
+    const run = runExclusive(async gen => {
       if (!state.comments.length) {
         await scrapeComments(DEFAULT_FETCH_TARGET, gen);
       }
       await runAnalysis({}, gen);
+    });
+    if (!run) return; // already in progress
+    try {
+      await run;
     } catch (err) {
       if (!(err instanceof StaleAbortError)) throw err;
-      // Silently abandoned: the user navigated away mid-flow. Nothing to
-      // show — whatever video is now active either has its own idle badge
-      // already or will get one from checkForNavigation()/tryLoadFromCache().
+      // Silently abandoned: the user navigated away mid-flow.
     }
   }
 
@@ -1003,13 +1001,48 @@
   //   1. YouTube's own custom events (yt-navigate-finish fires on virtually
   //      every SPA transition; yt-page-data-updated is a second, slightly
   //      different signal some YouTube builds use instead/also).
-  //   2. History API hooks (pushState/replaceState/popstate) — YouTube
-  //      updates the URL via pushState on every video change, so patching
-  //      these catches transitions even if YT's custom events don't fire.
+  //   2. popstate (back/forward). pushState/replaceState can't be hooked
+  //      from here: this content script runs in the isolated world, so
+  //      wrapping `history` would never see YouTube's own calls.
   //   3. A cheap poll (every 1s) comparing the URL's video id against what
   //      we last rendered — this is the ultimate fallback and guarantees we
   //      can never get permanently stuck on a stale video, regardless of
   //      which YouTube build/event quirk is in play.
+  // Title confirmation: on a fresh SPA video swap YouTube updates the URL
+  // before the title DOM/tab title, so the first getTitle() read can still
+  // be the PREVIOUS video's title (non-empty, so a plain "!state.title"
+  // check would accept it). Each candidate is compared to lastConfirmedTitle
+  // and only accepted once it differs — or on the last attempt, whatever is
+  // there. One chain per stateGeneration: checkForNavigation() runs on every
+  // 1s poll and every YouTube navigate event, and must not stack chains.
+  const TITLE_RETRY_DELAYS = [0, 200, 400, 700, 1100, 1600, 2300, 3200];
+  let titleRetryGen = -1;     // generation whose chain has been scheduled
+  let titleConfirmedGen = -1; // generation whose title has been confirmed
+  function scheduleTitleConfirmation(gen) {
+    if (titleRetryGen === gen) return;
+    titleRetryGen = gen;
+    TITLE_RETRY_DELAYS.forEach((delay, i) => {
+      setTimeout(() => {
+        if (gen !== stateGeneration) return; // navigated meanwhile; abandon this chain
+        if (titleConfirmedGen === gen) return; // already confirmed by an earlier attempt
+        const isLast = i === TITLE_RETRY_DELAYS.length - 1;
+        const candidate = getTitle();
+        if (!candidate) {
+          // No title at all by the final attempt: allow the next poll to
+          // re-arm one more chain rather than leaving the title blank.
+          if (isLast) titleRetryGen = -1;
+          return;
+        }
+        if (candidate !== lastConfirmedTitle || isLast) {
+          state.title = candidate;
+          lastConfirmedTitle = candidate;
+          titleConfirmedGen = gen;
+          updateBadge();
+        }
+      }, delay);
+    });
+  }
+
   function checkForNavigation() {
     if (!isWatchPage()) {
       if (state.videoId !== null || document.getElementById('ycr-badge')) {
@@ -1025,34 +1058,7 @@
       removeBadge(); // drop the old video's badge immediately, don't let it linger
       resetState();
     }
-    // Always (re)try grabbing the title if we don't have a *confirmed* one
-    // yet. On a fresh SPA video swap, YouTube updates the URL before it
-    // updates the title DOM/tab title — so a getTitle() call made right
-    // after isNewVideo fires can (and often does) still read back the
-    // PREVIOUS video's title text. That's a non-empty, truthy string, so a
-    // naive "!state.title" check would wrongly treat it as loaded and never
-    // look again, leaving the badge stuck on the old title. Guard against
-    // that by comparing each candidate to lastConfirmedTitle (the title
-    // that was showing before this navigation) and only accepting it once
-    // it differs — or, if nothing distinct shows up in time, accepting
-    // whatever's there on the last attempt rather than leaving it blank.
-    if (!state.title || state.title === lastConfirmedTitle) {
-      const attempts = [0, 200, 400, 700, 1100, 1600, 2300, 3200];
-      attempts.forEach((delay, i) => {
-        setTimeout(() => {
-          if (state.videoId !== vid) return; // navigated again meanwhile; abandon this chain
-          if (state.title && state.title !== lastConfirmedTitle) return; // already confirmed by an earlier/faster attempt
-          const candidate = getTitle();
-          if (!candidate) return;
-          const isLast = i === attempts.length - 1;
-          if (candidate !== lastConfirmedTitle || isLast) {
-            state.title = candidate;
-            lastConfirmedTitle = candidate;
-            updateBadge();
-          }
-        }, delay);
-      });
-    }
+    scheduleTitleConfirmation(stateGeneration);
     if (isNewVideo || !document.getElementById('ycr-badge')) {
       updateBadge();
     }
@@ -1060,6 +1066,7 @@
       state.cacheChecked = true;
       tryLoadFromCache(vid);
     }
+    ensureObserverScope();
   }
 
   document.addEventListener('yt-navigate-finish', checkForNavigation);
@@ -1067,21 +1074,6 @@
   document.addEventListener('yt-page-data-updated', checkForNavigation);
   window.addEventListener('popstate', checkForNavigation);
   window.addEventListener('load', checkForNavigation);
-
-  // Patch pushState/replaceState so we hear about YouTube's own client-side
-  // URL changes, which is how it actually navigates between videos.
-  (function hookHistory() {
-    const wrap = fnName => {
-      const original = history[fnName];
-      history[fnName] = function (...args) {
-        const result = original.apply(this, args);
-        checkForNavigation();
-        return result;
-      };
-    };
-    wrap('pushState');
-    wrap('replaceState');
-  })();
 
   // Belt-and-suspenders poll — catches anything the above missed.
   setInterval(checkForNavigation, 1000);
@@ -1129,25 +1121,28 @@
     return document.body; // fallback before the title area exists yet
   }
 
-  let currentObserverScope = findObserverScope();
+  let currentObserverScope = null;
   const mo = new MutationObserver(() => {
     if (isWatchPage() && !document.getElementById('ycr-badge')) {
       updateBadge();
     }
-    // Re-scope if the title area appeared/moved since we last attached
-    // (e.g. we started on document.body before the metadata container
-    // existed, or YouTube swapped in a whole new container node — in
-    // which case our old observed node may now be a detached orphan that
-    // will never fire again, so this re-check must happen on every
-    // invocation, not just once).
-    const desiredScope = findObserverScope();
-    if (desiredScope !== currentObserverScope) {
-      currentObserverScope = desiredScope;
-      mo.disconnect();
-      mo.observe(currentObserverScope, { childList: true, subtree: true });
-    }
+    ensureObserverScope();
   });
-  mo.observe(currentObserverScope, { childList: true, subtree: true });
+
+  // Re-attach the observer when the title area appeared/moved since we last
+  // attached (we started on document.body before the metadata container
+  // existed, or YouTube swapped in a whole new container node). A detached
+  // observed node never fires again, so this cannot rely on the observer's
+  // own callback alone: checkForNavigation() (YouTube's navigate events and
+  // the 1s poll) calls it too. Cost: one querySelector walk + a compare.
+  function ensureObserverScope() {
+    const desiredScope = findObserverScope();
+    if (desiredScope === currentObserverScope) return;
+    currentObserverScope = desiredScope;
+    mo.disconnect();
+    mo.observe(currentObserverScope, { childList: true, subtree: true });
+  }
+  ensureObserverScope();
 
   checkForNavigation();
 
@@ -1169,92 +1164,44 @@
       sendResponse({ ok: true, state });
       return;
     }
-    if (msg.type === 'SCRAPE_COMMENTS') {
-      // Single-flight guard: without this, a rapid double-trigger (e.g.
-      // the on-page badge click AND the popup's own Analyze/Scrape
-      // action landing close together for the SAME video/generation)
-      // would both pass the generation check below — same gen, no
-      // navigation happened — and interleave two independent
-      // scrapeComments() runs writing into the same state object at the
-      // same time. The stateGeneration guard only protects against
-      // cross-VIDEO contamination; this protects against concurrent
-      // same-video runs. Mirrors the check onBadgeClick() already applies.
-      if (state.status === 'scraping' || state.status === 'analyzing') {
-        sendResponse({ ok: false, error: 'An analysis is already in progress for this video.' });
+    // Scrape/analyze handlers share one single-flight lock with the badge
+    // click (runExclusive); a concurrent trigger for the same generation is
+    // rejected rather than run interleaved against the same state object.
+    const respondExclusive = (fn, busyMsg, staleMsg) => {
+      const run = runExclusive(fn);
+      if (!run) {
+        sendResponse({ ok: false, error: busyMsg });
         return true;
       }
-      const gen = stateGeneration;
-      scrapeComments(msg.target || DEFAULT_FETCH_TARGET, gen).then(() => {
-        sendResponse({ ok: true, state });
-      }).catch(err => {
-        if (err instanceof StaleAbortError) {
-          sendResponse({ ok: false, error: 'Navigated to a different video while scraping — please try again.' });
-        } else {
-          sendResponse({ ok: false, error: String(err.message || err) });
-        }
+      run.then(() => sendResponse({ ok: true, state })).catch(err => {
+        sendResponse({ ok: false, error: err instanceof StaleAbortError ? staleMsg : String(err.message || err) });
       });
       return true;
+    };
+    const BUSY = 'An analysis is already in progress for this video.';
+    if (msg.type === 'SCRAPE_COMMENTS') {
+      return respondExclusive(
+        gen => scrapeComments(msg.target || DEFAULT_FETCH_TARGET, gen),
+        BUSY,
+        'Navigated to a different video while scraping — please try again.'
+      );
     }
     if (msg.type === 'ANALYZE') {
-      // Same single-flight guard as SCRAPE_COMMENTS above — see that
-      // comment. This is the specific gap a naive fix could miss: the
-      // on-page badge's onBadgeClick() already had this check, but this
-      // message handler (what the POPUP's Analyze button drives) did
-      // not, so a badge click and a popup click landing close together
-      // for the same video could still race each other even after the
-      // cross-video generation guard was added.
-      if (state.status === 'scraping' || state.status === 'analyzing') {
-        sendResponse({ ok: false, error: 'An analysis is already in progress for this video.' });
-        return true;
-      }
-      const gen = stateGeneration;
-      (async () => {
-        try {
-          if (!state.comments.length) await scrapeComments(DEFAULT_FETCH_TARGET, gen);
-          await runAnalysis({}, gen);
-          sendResponse({ ok: true, state });
-        } catch (err) {
-          if (err instanceof StaleAbortError) {
-            sendResponse({ ok: false, error: 'Navigated to a different video mid-analysis — please try again.' });
-          } else {
-            sendResponse({ ok: false, error: String(err.message || err) });
-          }
-        }
-      })();
-      return true;
+      return respondExclusive(async gen => {
+        if (!state.comments.length) await scrapeComments(DEFAULT_FETCH_TARGET, gen);
+        await runAnalysis({}, gen);
+      }, BUSY, 'Navigated to a different video mid-analysis — please try again.');
     }
     if (msg.type === 'REDO_WITH_NOTE') {
       // Triggered from the dashboard after adding/editing a note on a past
-      // analysis. Always re-scrapes fresh comments (a stale in-memory set
-      // from a prior visit isn't good enough — the whole point is a genuine
-      // redo) and passes the note through as an explicit correction the
-      // model must address, plus a link back to the entry being corrected.
-      //
-      // Same single-flight guard as SCRAPE_COMMENTS/ANALYZE above. A redo
-      // is dispatched from the dashboard (a different extension page/tab
-      // context than the video tab), so it's easy for it to land while an
-      // ordinary analysis triggered from the badge/popup on the video tab
-      // itself is still running — without this check both would scrape
-      // and analyze concurrently into the same state object.
-      if (state.status === 'scraping' || state.status === 'analyzing') {
-        sendResponse({ ok: false, error: 'An analysis is already in progress for this video — please wait for it to finish before redoing.' });
-        return true;
-      }
-      const gen = stateGeneration;
-      (async () => {
-        try {
-          await scrapeComments(DEFAULT_FETCH_TARGET, gen);
-          await runAnalysis({ userNote: msg.userNote, redoOfId: msg.redoOfId }, gen);
-          sendResponse({ ok: true, state });
-        } catch (err) {
-          if (err instanceof StaleAbortError) {
-            sendResponse({ ok: false, error: 'Navigated to a different video mid-redo — please try again.' });
-          } else {
-            sendResponse({ ok: false, error: String(err.message || err) });
-          }
-        }
-      })();
-      return true;
+      // analysis. Always re-scrapes fresh comments (the whole point is a
+      // genuine redo) and passes the note through as an explicit correction
+      // the model must address, plus a link back to the entry being corrected.
+      return respondExclusive(async gen => {
+        await scrapeComments(DEFAULT_FETCH_TARGET, gen);
+        await runAnalysis({ userNote: msg.userNote, redoOfId: msg.redoOfId }, gen);
+      }, 'An analysis is already in progress for this video — please wait for it to finish before redoing.',
+      'Navigated to a different video mid-redo — please try again.');
     }
   });
 })();

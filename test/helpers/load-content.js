@@ -93,8 +93,13 @@ function deferred() {
 }
 
 async function loadContent({ videoId = vid('init'), title = 'Initial Video Title' } = {}) {
+  // Mirrors YouTube's nesting: the badge observer scopes to the title
+  // anchor's parent (#above-the-fold), not document.body, so tests can
+  // exercise that container being swapped out wholesale.
   const html = `<!doctype html><html><body>
-    <div id="title"><h1><yt-formatted-string>${title}</yt-formatted-string></h1></div>
+    <ytd-watch-metadata><div id="above-the-fold">
+      <div id="title"><h1><yt-formatted-string>${title}</yt-formatted-string></h1></div>
+    </div></ytd-watch-metadata>
   </body></html>`;
   const dom = new JSDOM(html, {
     url: `https://www.youtube.com/watch?v=${videoId}`,
@@ -128,6 +133,18 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
     return d.promise;
   };
 
+  // ---- badge click capture ----
+  // onBadgeClick ignores untrusted (script-dispatched) events, and jsdom
+  // always marks dispatchEvent() events untrusted. Capture the handler
+  // content.js attaches to the badge so tests can invoke it with a
+  // trusted-shaped event, the way a real user click would arrive.
+  let badgeClickHandler = null;
+  const origAdd = window.EventTarget.prototype.addEventListener;
+  window.EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (type === 'click' && this && this.id === 'ycr-badge') badgeClickHandler = fn;
+    return origAdd.call(this, type, fn, opts);
+  };
+
   const scriptSrc = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
   window.eval(scriptSrc);
   // content.js's IIFE runs synchronously through checkForNavigation()'s
@@ -154,6 +171,12 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
         if (!listener) throw new Error('content.js has not registered an onMessage listener yet');
         listener(msg, sender, resolve);
       });
+    },
+    // Simulates a genuine user click on the on-page badge. Returns the
+    // handler's promise (onBadgeClick is async).
+    trustedBadgeClick() {
+      if (!badgeClickHandler) throw new Error('badge click handler not captured');
+      return badgeClickHandler({ isTrusted: true });
     },
     // Resolves the next pending sendMessage of a given type (FIFO within
     // that type) with `value`. Throws if none is queued — surfaces test
@@ -208,6 +231,10 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
         if (h1) h1.textContent = newTitle;
       }
       window.history.pushState({}, '', `/watch?v=${newVideoId}`);
+      // YouTube announces SPA transitions with yt-navigate-finish; that (and
+      // the 1s poll) is how content.js learns about them — it runs in the
+      // isolated world and cannot observe the page's pushState calls.
+      window.document.dispatchEvent(new window.Event('yt-navigate-finish'));
     },
     async tick(ms = 5) {
       await new Promise((r) => setTimeout(r, ms));

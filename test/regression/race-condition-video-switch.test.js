@@ -341,3 +341,120 @@ test('refresh+reanalyze+switch: re-analyzing a video after a page refresh (long 
   assert.equal(contaminated, false, 'no comment from A\'s stale post-refresh chain may appear in B\'s state');
   await h.close();
 });
+
+// ---------------------------------------------------------------------
+// runExclusive single-flight lock (one lock for badge click + all three
+// message handlers, released on navigation and in `finally`).
+// ---------------------------------------------------------------------
+
+async function drainScrape(h, label) {
+  // Resolve top + newest pool fetches for an in-flight API scrape.
+  await h.tick(10);
+  h.resolveFetch(h.makeCommentsPage(3, `${label}_TOP`));
+  await h.tick(10);
+  if (h.pendingFetches.length) h.resolveFetch(h.makeCommentsPage(3, `${label}_NEW`));
+  await h.tick(10);
+}
+
+test('single-flight: badge click + popup ANALYZE + dashboard REDO at once send exactly ONE ANALYZE_CLAIM', async () => {
+  const h = await loadContent({ videoId: vid('sfx1'), title: 'Triple Trigger' });
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
+
+  const click = h.trustedBadgeClick();
+  const analyze = h.sendRuntimeMessage({ type: 'ANALYZE' });
+  const redo = h.sendRuntimeMessage({ type: 'REDO_WITH_NOTE', userNote: 'n', redoOfId: 'x' });
+
+  const [a, r] = await Promise.all([analyze, redo]);
+  assert.equal(a.ok, false);
+  assert.match(a.error, /already in progress/i);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /already in progress/i);
+
+  await drainScrape(h, 'ONE');
+  assert.equal(h.countPending('ANALYZE_CLAIM'), 1, 'exactly one ANALYZE_CLAIM must be sent');
+  h.resolveMessage('ANALYZE_CLAIM', { ok: true, result: { rating: 7, verdict: 'Mixed', summary: 's' } });
+  await click;
+  assert.equal(h.countPending('ANALYZE_CLAIM'), 0);
+  await h.close();
+});
+
+test('single-flight: navigating mid-run releases the lock so the new video can be analyzed immediately', async () => {
+  const h = await loadContent({ videoId: vid('sfn1'), title: 'Lock A' });
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
+
+  const runA = h.sendRuntimeMessage({ type: 'ANALYZE' });
+  await h.tick(10);
+  assert.equal(h.pendingFetches.length, 1, 'A\'s fetch is in flight (lock held)');
+
+  h.navigateTo(vid('sfn2'), 'Lock B');
+  await h.tick(10);
+
+  const runB = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
+  await h.tick(10);
+  assert.equal(h.pendingFetches.length, 2, 'B\'s scrape must have started (not rejected as already in progress)');
+
+  // Drain B (newest-queued) first, then A's stale fetch.
+  const popResolve = (body) => h.pendingFetches.pop().resolve({ ok: true, status: 200, json: async () => body });
+  popResolve(h.makeCommentsPage(3, 'B_TOP'));
+  await h.tick(10);
+  popResolve(h.makeCommentsPage(3, 'B_NEW'));
+  const bRes = await runB;
+  assert.equal(bRes.ok, true, 'B\'s scrape must succeed');
+
+  h.resolveFetch(h.makeCommentsPage(3, 'A_STALE'));
+  await h.tick(10);
+  while (h.pendingFetches.length) h.resolveFetch(h.makeCommentsPage(1, 'A_STALE2'));
+  const aRes = await runA;
+  assert.equal(aRes.ok, false, 'A\'s abandoned run reports ok:false');
+  await h.close();
+});
+
+test('single-flight: a scrape that throws a non-stale error ends in status "error" and releases the lock', async () => {
+  const h = await loadContent({ videoId: vid('sfe1'), title: 'Scrape Error' });
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
+  const realScrollTo = h.window.scrollTo;
+  h.window.scrollTo = () => { throw new Error('DOM fallback exploded'); };
+
+  const first = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
+  await h.tick(10);
+  h.rejectFetch(new Error('net down (top)'));
+  await h.tick(10);
+  h.rejectFetch(new Error('net down (newest)'));
+  const res = await first;
+  assert.equal(res.ok, false);
+  assert.match(res.error, /exploded/);
+
+  const st = await h.sendRuntimeMessage({ type: 'GET_STATE' });
+  assert.equal(st.state.status, 'error', 'a non-stale scrape failure must not leave status stuck on "scraping"');
+  assert.match(st.state.error, /exploded/);
+
+  h.window.scrollTo = realScrollTo;
+  const second = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
+  await h.tick(10);
+  assert.equal(h.pendingFetches.length, 1, 'a second trigger after the error must be accepted (lock released)');
+  await drainScrape(h, 'RETRY');
+  assert.equal((await second).ok, true);
+  await h.close();
+});
+
+test('scrape progress: state.comments is never a sparse placeholder array; progress lives in progressCount', async () => {
+  const h = await loadContent({ videoId: vid('sfp1'), title: 'Progress' });
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
+
+  const run = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });
+  await h.tick(10);
+  h.resolveFetch(h.makeCommentsPage(5, 'P_TOP'));
+  await h.tick(10);
+
+  const st = (await h.sendRuntimeMessage({ type: 'GET_STATE' })).state;
+  assert.equal(st.status, 'scraping');
+  assert.equal(Object.keys(st.comments).length, st.comments.length, 'state.comments must not contain holes');
+  assert.equal(st.comments.length, 0, 'no real comments are committed until the scrape finishes');
+  assert.equal(st.progressCount, 5);
+  assert.equal(h.document.getElementById('ycr-badge').textContent, 'Reading comments… (5)');
+
+  h.resolveFetch(h.makeCommentsPage(2, 'P_NEW'));
+  const done = await run;
+  assert.equal(done.state.comments.length, 7);
+  await h.close();
+});

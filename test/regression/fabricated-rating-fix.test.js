@@ -22,6 +22,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { loadBackground } = require('../helpers/load-background');
 
 const ROOT = path.join(__dirname, '..', '..');
@@ -62,7 +63,7 @@ test('fabricated-rating-fix: a missing rating field throws instead of silently d
   }));
   await assert.rejects(
     () => context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' }),
-    /valid numeric rating/i,
+    /valid 1-10 rating/i,
     'a missing rating field must throw a descriptive error, not resolve with a fabricated rating:5'
   );
 });
@@ -76,7 +77,7 @@ test('fabricated-rating-fix: a non-numeric rating string (e.g. model returned pr
   }));
   await assert.rejects(
     () => context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' }),
-    /valid numeric rating/i,
+    /valid 1-10 rating/i,
     'a non-numeric rating string must throw, not silently coerce to 5 via Number(x) || 5'
   );
 });
@@ -90,7 +91,7 @@ test('fabricated-rating-fix: rating: null throws instead of defaulting to 5', as
   }));
   await assert.rejects(
     () => context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' }),
-    /valid numeric rating/i
+    /valid 1-10 rating/i
   );
 });
 
@@ -103,35 +104,58 @@ test('fabricated-rating-fix: rating: NaN (via a literal "NaN" string) throws ins
   }));
   await assert.rejects(
     () => context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' }),
-    /valid numeric rating/i
+    /valid 1-10 rating/i
   );
 });
 
-test('sanity: a genuinely numeric rating (including as a numeric STRING, which the schema allows) still works normally and is clamped as before', async () => {
+async function analyzeWith(body) {
   const { context, storageLocal, setFetch } = loadBackground();
-  await storageLocal.set({ settings: { provider: 'openai', apiKey: 'sk-fake', model: 'gpt-4o-mini' } });
-  setFetch(fetchReturning({
-    content_category: 'Technology', video_format: 'Review',
-    rating: '7', verdict: 'Mostly Confirmed', summary: 'x',
-  }));
-  const result = await context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' });
-  assert.equal(result.rating, 7, 'a numeric-string rating must still parse and clamp normally — the fix only rejects genuinely non-numeric input, not numeric strings');
+  await storageLocal.set({ settings: { provider: 'openai', apiKey: 'sk-test-not-real', model: 'gpt-4o-mini' } });
+  setFetch(fetchReturning({ content_category: 'Technology', video_format: 'Review', summary: 'x', ...body }));
+  return context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' });
+}
+
+// --- Strict rating parse: no hex/prefix coercion, no silent clamping ---
+
+for (const bad of ['0x7', 0, 15, -3, '7abc', '', '  ', Infinity, true, [7]]) {
+  test(`strict-rating: ${JSON.stringify(bad)} is rejected, not coerced or clamped`, async () => {
+    await assert.rejects(() => analyzeWith({ rating: bad, verdict: 'Mixed' }), /valid 1-10 rating/i);
+  });
+}
+
+for (const [good, expected] of [[7, 7], ['7', 7], [7.4, 7], [' 8 ', 8], [1, 1], [10, 10], ['9.6', 10]]) {
+  test(`strict-rating: ${JSON.stringify(good)} parses to ${expected}`, async () => {
+    const result = await analyzeWith({ rating: good, verdict: 'Mixed' });
+    assert.equal(result.rating, expected);
+  });
+}
+
+// --- Strict verdict validation: no silent "Insufficient Evidence" default ---
+
+test('strict-verdict: a missing verdict throws instead of defaulting', async () => {
+  await assert.rejects(() => analyzeWith({ rating: 7 }), /invalid verdict/i);
 });
 
-test('sanity: rating: 0 (falsy but numerically valid... though outside the 1-10 schema) is clamped up to 1, not treated as "missing"', async () => {
-  // This is the key regression the old `|| 5` fallback logic risked
-  // getting wrong in the other direction: 0 is falsy in JS, so a naive
-  // fix that just changed the fallback value (instead of switching to an
-  // explicit Number.isFinite check) could have accidentally routed a
-  // genuine (if out-of-schema) 0 through the "missing" error path too.
-  const { context, storageLocal, setFetch } = loadBackground();
-  await storageLocal.set({ settings: { provider: 'openai', apiKey: 'sk-fake', model: 'gpt-4o-mini' } });
-  setFetch(fetchReturning({
-    content_category: 'Technology', video_format: 'Review',
-    rating: 0, verdict: 'Debunked', summary: 'x',
-  }));
-  const result = await context.analyzeClaim('Some Video', DISTINCT_COMMENTS, { videoId: 'abcdefghijk' });
-  assert.equal(result.rating, 1, 'rating:0 is a valid (if out-of-range) number and must be clamped to 1, not rejected as missing');
+test('strict-verdict: a misspelled verdict ("Confirmd") throws instead of passing through', async () => {
+  await assert.rejects(() => analyzeWith({ rating: 7, verdict: 'Confirmd' }), /invalid verdict/i);
+});
+
+for (const verdict of ['Confirmed', 'Mostly Confirmed', 'Mixed', 'Mostly Debunked', 'Debunked']) {
+  test(`strict-verdict: "${verdict}" is accepted unchanged`, async () => {
+    const result = await analyzeWith({ rating: 6, verdict });
+    assert.equal(result.verdict, verdict);
+    assert.equal(result.rating, 6);
+  });
+}
+
+test('strict-verdict: VALID_CLAIM_VERDICTS equals the verdict list in the prompt schema the model receives', () => {
+  const { context } = loadBackground();
+  const { system } = context.buildPrompt('t', [{ text: 'a substantive comment here', likes: '1' }], 10, {});
+  const line = system.split('\n').find((l) => l.trim().startsWith('"verdict":'));
+  assert.ok(line, 'prompt schema must contain a "verdict" line');
+  const fromPrompt = [...line.matchAll(/"([^"]+)"/g)].map((m) => m[1]).filter((v) => v !== 'verdict');
+  const valid = vm.runInContext('[...VALID_CLAIM_VERDICTS]', context);
+  assert.deepEqual([...fromPrompt].sort(), [...valid].sort());
 });
 
 test('insufficient-evidence-rating-suppression: content.js badge rendering omits the numeric "N/10" prefix when verdict is Insufficient Evidence', () => {

@@ -96,6 +96,9 @@ function evidenceVolumeFor(analyzedCount) {
 // claim vs. vibes paths turn out to need different thresholds).
 const MIN_COMMENTS_FOR_CLAIM_VERDICT = 6;
 
+// Exactly the verdict list in buildPrompt()'s JSON schema (a test pins the two together).
+const VALID_CLAIM_VERDICTS = new Set(['Confirmed', 'Mostly Confirmed', 'Mixed', 'Mostly Debunked', 'Debunked', 'Insufficient Evidence']);
+
 // ---------------------------------------------------------------------
 // Cost-runaway guard: a simple in-memory cooldown, keyed by videoId, on how
 // often analyzeClaim() will actually place a paid LLM call for the SAME
@@ -1962,31 +1965,22 @@ async function analyzeClaim(title, comments, meta = {}) {
   if (guidanceApplied.length) await bumpGuidanceUsage(guidanceApplied.map(g => g.id));
 
   const result = outcome.result;
-  // Do NOT silently default a missing/non-numeric rating to a fake
-  // "neutral" 5 — that produces a plausible-looking but entirely made-up
-  // score (e.g. a real incident where the model returned no usable rating
-  // and the UI still showed "5/10" as if it meant something). Treat a
-  // malformed rating field as a failed analysis instead, same as a
-  // malformed JSON response — the caller already surfaces thrown errors
-  // as an explicit "Rating failed" state rather than a fabricated result.
-  //
-  // Explicitly reject null/undefined/empty/non-numeric-type BEFORE the
-  // Number() coercion, not just after: Number(null) is 0 and Number('')
-  // is also 0 — both perfectly "finite" — so a bare Number.isFinite()
-  // check alone would silently accept an explicit `"rating": null` (a
-  // real shape a model can return) as a genuine rating of 0/1 instead of
-  // recognizing it as missing. Numeric strings ("7") are still accepted,
-  // matching the schema's documented "integer 1-10" contract loosely
-  // enough to tolerate a model that quotes the number.
+  // No fabricated defaults: a rating that isn't a plain 1-10 number (or a
+  // plain numeric string — the model sometimes quotes it) fails the
+  // analysis, and so does a verdict outside the schema's list. The caller
+  // surfaces thrown errors as an explicit "Rating failed" state. Number()
+  // alone would accept "0x7"/""/null, and clamping would hide a broken
+  // response, hence the explicit shape check and range check.
   const rawRating = result.rating;
-  const ratingLooksNumeric =
-    (typeof rawRating === 'number' || (typeof rawRating === 'string' && rawRating.trim() !== ''));
-  const numericRating = ratingLooksNumeric ? Number(rawRating) : NaN;
-  if (!Number.isFinite(numericRating)) {
-    throw new Error(`Model response is missing a valid numeric rating (got ${JSON.stringify(rawRating)}). Refusing to substitute a default score.`);
+  const n = typeof rawRating === 'number' ? rawRating
+    : (typeof rawRating === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(rawRating)) ? Number(rawRating) : NaN;
+  if (!Number.isFinite(n) || n < 1 || n > 10) {
+    throw new Error(`Model response has no valid 1-10 rating (got ${JSON.stringify(rawRating)}). Refusing to substitute a default score.`);
   }
-  result.rating = Math.max(1, Math.min(10, Math.round(numericRating)));
-  result.verdict = result.verdict || 'Insufficient Evidence';
+  result.rating = Math.round(n);
+  if (!VALID_CLAIM_VERDICTS.has(result.verdict)) {
+    throw new Error(`Model response has an invalid verdict (got ${JSON.stringify(result.verdict)}). Refusing to substitute a default.`);
+  }
   result.summary = result.summary || '';
   result.supporting_points = Array.isArray(result.supporting_points) ? result.supporting_points : [];
   result.contradicting_points = Array.isArray(result.contradicting_points) ? result.contradicting_points : [];

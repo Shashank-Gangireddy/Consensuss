@@ -1422,7 +1422,13 @@ async function validateWithReddit(meta) {
   }
   requireModel(settings);
 
-  const { title, ytResult } = meta;
+  // Gate on the analysis THIS worker cached for the video, never on a
+  // client-supplied copy: a forged {video_format:'Review',
+  // top_recommendation:'x'} message must not be able to unlock a paid
+  // query-builder call for a video whose real result has no pick.
+  const { title } = meta;
+  const cached = await getCachedAnalysis(meta.videoId);
+  const ytResult = cached && cached.result;
   if (!ytResult) throw new Error('No existing analysis to validate — rate the claim first.');
 
   // Defense-in-depth: the popup hides the "Check against Reddit" button
@@ -2439,8 +2445,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     validateWithReddit({
       title: msg.payload?.title,
       videoId: msg.payload?.videoId,
-      url: msg.payload?.url,
-      ytResult: msg.payload?.ytResult
+      url: msg.payload?.url
+      // payload.ytResult is deliberately ignored — validateWithReddit
+      // loads the cached analysis for videoId itself.
     })
       .then(result => sendResponse({ ok: true, result }))
       .catch(err => sendResponse({ ok: false, error: String(err.message || err) }));

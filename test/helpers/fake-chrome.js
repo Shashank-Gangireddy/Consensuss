@@ -3,7 +3,7 @@
 // content.js/page-bridge.js/options.js in a vm context and exercise their
 // real logic (not reimplementations of it).
 
-function makeFakeChromeStorageLocal(initial = {}) {
+function makeFakeChromeStorageLocal(initial = {}, areaName = 'local') {
   let store = { ...initial };
   const listeners = [];
   return {
@@ -23,7 +23,7 @@ function makeFakeChromeStorageLocal(initial = {}) {
         changes[k] = { oldValue: store[k], newValue: v };
         store[k] = v;
       }
-      for (const l of listeners) l(changes, 'local');
+      for (const l of listeners) l(changes, areaName);
       return undefined;
     },
     _dump() {
@@ -36,9 +36,17 @@ function makeFakeChromeStorageLocal(initial = {}) {
   };
 }
 
-function makeFakeChrome({ extensionId = 'fakeextensionid0000000000000000' } = {}) {
+// chrome.storage.session survives a service-worker restart but not a
+// browser restart. Pass an existing `storageSession` to simulate a worker
+// restart: re-load background.js against the same session area.
+function makeFakeChromeStorageSession(initial = {}) {
+  return makeFakeChromeStorageLocal(initial, 'session');
+}
+
+function makeFakeChrome({ extensionId = 'fakeextensionid0000000000000000', storageSession } = {}) {
   const messageListeners = [];
   const storageLocal = makeFakeChromeStorageLocal();
+  const session = storageSession || makeFakeChromeStorageSession();
   const chrome = {
     runtime: {
       id: extensionId,
@@ -61,6 +69,7 @@ function makeFakeChrome({ extensionId = 'fakeextensionid0000000000000000' } = {}
     },
     storage: {
       local: storageLocal,
+      session,
       onChanged: {
         addListener(fn) {
           storageLocal._onChangedListeners.push(fn);
@@ -88,7 +97,7 @@ function makeFakeChrome({ extensionId = 'fakeextensionid0000000000000000' } = {}
       },
     },
   };
-  return { chrome, messageListeners, storageLocal };
+  return { chrome, messageListeners, storageLocal, storageSession: session };
 }
 
-module.exports = { makeFakeChrome, makeFakeChromeStorageLocal };
+module.exports = { makeFakeChrome, makeFakeChromeStorageLocal, makeFakeChromeStorageSession };

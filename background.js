@@ -124,118 +124,160 @@ async function nextQuirkyLowCommentMessage() {
 const VALID_CLAIM_VERDICTS = new Set(['Confirmed', 'Mostly Confirmed', 'Mixed', 'Mostly Debunked', 'Debunked', 'Insufficient Evidence']);
 
 // ---------------------------------------------------------------------
-// Cost-runaway guard: a simple in-memory cooldown, keyed by videoId, on how
-// often analyzeClaim() will actually place a paid LLM call for the SAME
-// video. Defense-in-depth against any bug or edge case that could fire
-// repeated calls in a tight loop (a stuck retry, a rapid double-click, a
-// compromised/malicious page trying to trigger many calls) — independent
-// of the sender.id check on the message listener below, which stops
-// *unauthorized* callers but not a legitimate one misbehaving. In-memory
-// (service worker lifetime) is fine here: this is a burst guard, not a
-// persistent quota, and a worker restart clearing it is an acceptable
-// trade-off against added storage.local traffic on every single call.
+// Cost-runaway guards. Three independent limits protect the user's paid
+// OpenAI/Anthropic/Gemini budget against a stuck retry, a rapid
+// double-click, or another script on youtube.com spoofing fresh videoIds
+// via history.pushState and clicking the badge in a loop (the sender.id
+// check on the message listener stops *unauthorized* callers, not a
+// legitimate one misbehaving):
+//   - a GLOBAL sliding window (GLOBAL_RATE_MAX_CALLS per
+//     GLOBAL_RATE_WINDOW_MS) across all videos and both call kinds,
+//   - a per-video cooldown, in separate namespaces for analysis and
+//     Reddit validation so neither starves the other,
+//   - a longer per-video cooldown after a failed Reddit query-builder call.
+//
+// Design:
+//   - assertAllowed() is read-only and runs EVERY check; recordCall() runs
+//     only after all of them pass, so a call rejected by (say) the
+//     per-video cooldown never burns a global slot.
+//   - Callers acquire a slot (acquireCallSlot) only immediately before a
+//     paid provider call: the below-floor low-comment path makes no LLM
+//     call and therefore consumes nothing.
+//   - State lives in chrome.storage.session (survives MV3 worker restarts,
+//     cleared with the browser session, not readable by content scripts
+//     under the default TRUSTED_CONTEXTS access level). Because storage is
+//     async, load → check → record → save is serialized through a promise
+//     chain so two simultaneous messages can't both pass the check before
+//     either records.
+//   - A missing or malformed videoId is rejected rather than skipping the
+//     per-video guard.
 // ---------------------------------------------------------------------
 const ANALYSIS_COOLDOWN_MS = 5000;
-const recentAnalysisAt = new Map(); // videoId -> timestamp of last call
-
-// ---------------------------------------------------------------------
-// GLOBAL cost-abuse guard — closes the gap the per-videoId cooldown above
-// leaves open. checkAnalysisCooldown() only throttles repeats of the SAME
-// video within 5s; it does nothing to stop many DIFFERENT videoIds from
-// each getting one paid call in quick succession. Since content.js's badge
-// click handler lives in the shared page DOM, any other script executing
-// on youtube.com (another extension's content script, a userscript, a
-// YouTube-side XSS) could spoof a fresh videoId per iteration via
-// history.pushState and click the badge in a loop, sailing straight past
-// the per-video cooldown and burning through the user's real OpenAI/
-// Anthropic/Gemini budget unattended. This is a sliding-window cap on
-// TOTAL analysis calls regardless of videoId, independent of and in
-// addition to the per-video cooldown. Deliberately in-memory (service
-// worker lifetime) like the per-video map above — a worker restart
-// resetting the window is an acceptable trade-off against added
-// storage.local traffic on every call, and an attacker forcing worker
-// restarts to reset this gains nothing since MV3 already tears down and
-// re-spawns workers on its own idle timer regardless.
-// ---------------------------------------------------------------------
+// Slightly longer than the analysis cooldown: a single Reddit validation is
+// 1 search + up to 3 thread fetches + up to 2 LLM calls.
+const REDDIT_COOLDOWN_MS = 8000;
+// A failed query-builder call is usually a transient API/key problem;
+// immediately hammering "retry" burns another paid call on the same
+// likely-to-fail request.
+const REDDIT_QUERY_FAILURE_COOLDOWN_MS = 30000;
 const GLOBAL_RATE_WINDOW_MS = 60_000;
 const GLOBAL_RATE_MAX_CALLS = 12; // generous for real interactive use, well below what a runaway loop would attempt
-let globalCallTimestamps = [];
 
-function checkGlobalRateLimit() {
-  const now = Date.now();
-  globalCallTimestamps = globalCallTimestamps.filter(t => now - t < GLOBAL_RATE_WINDOW_MS);
-  if (globalCallTimestamps.length >= GLOBAL_RATE_MAX_CALLS) {
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const RATE_LIMIT_STORAGE_KEY = 'rateLimitState';
+
+function emptyRateState() {
+  return { global: [], analysis: {}, reddit: {}, redditFail: {} };
+}
+
+// Own-property read so ids like "constructor" never hit Object.prototype.
+function rateEntry(map, videoId) {
+  return Object.prototype.hasOwnProperty.call(map, videoId) ? map[videoId] : undefined;
+}
+
+function pruneRateState(state, now) {
+  const keep = (map, windowMs) => {
+    const out = {};
+    for (const [k, t] of Object.entries(map || {})) {
+      if (typeof t === 'number' && now - t < windowMs) out[k] = t;
+    }
+    return out;
+  };
+  return {
+    global: (Array.isArray(state?.global) ? state.global : []).filter(t => typeof t === 'number' && now - t < GLOBAL_RATE_WINDOW_MS),
+    analysis: keep(state?.analysis, ANALYSIS_COOLDOWN_MS),
+    reddit: keep(state?.reddit, REDDIT_COOLDOWN_MS),
+    redditFail: keep(state?.redditFail, REDDIT_QUERY_FAILURE_COOLDOWN_MS)
+  };
+}
+
+// Read-only: throws on the first failing check, never mutates `state`.
+// kind: 'analysis' | 'reddit'.
+function assertAllowed(state, kind, videoId, now = Date.now()) {
+  if (typeof videoId !== 'string' || !YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+    throw new Error('Invalid video id.');
+  }
+  if (state.global.length >= GLOBAL_RATE_MAX_CALLS) {
     throw new Error('Too many analyses in a short time — please wait a minute before trying again.');
   }
-  globalCallTimestamps.push(now);
+  if (kind === 'reddit') {
+    const lastFail = rateEntry(state.redditFail, videoId);
+    if (lastFail && now - lastFail < REDDIT_QUERY_FAILURE_COOLDOWN_MS) {
+      const remainingSec = Math.ceil((REDDIT_QUERY_FAILURE_COOLDOWN_MS - (now - lastFail)) / 1000);
+      throw new Error(`Reddit search-query lookup failed last time — please wait ${remainingSec}s before retrying.`);
+    }
+    const last = rateEntry(state.reddit, videoId);
+    if (last && now - last < REDDIT_COOLDOWN_MS) {
+      throw new Error('Please wait a few seconds before re-validating the same video again.');
+    }
+  } else {
+    const last = rateEntry(state.analysis, videoId);
+    if (last && now - last < ANALYSIS_COOLDOWN_MS) {
+      throw new Error('Please wait a few seconds before re-analyzing the same video again.');
+    }
+  }
+}
+
+// Only called after assertAllowed() passed for the same state/kind/id.
+function recordCall(state, kind, videoId, now = Date.now()) {
+  state.global.push(now);
+  if (kind === 'reddit') state.reddit[videoId] = now;
+  else state.analysis[videoId] = now;
+}
+
+let rateLimitChain = Promise.resolve();
+function withRateLimitLock(fn) {
+  const run = rateLimitChain.then(fn);
+  rateLimitChain = run.catch(() => {}); // a rejected step must not wedge the chain
+  return run;
+}
+
+async function loadRateState(now) {
+  const stored = await chrome.storage.session.get(RATE_LIMIT_STORAGE_KEY);
+  return pruneRateState(stored?.[RATE_LIMIT_STORAGE_KEY] || emptyRateState(), now);
+}
+
+async function saveRateState(state) {
+  await chrome.storage.session.set({ [RATE_LIMIT_STORAGE_KEY]: state });
+}
+
+// Check every limit, then record — atomically with respect to other
+// callers. Call ONLY immediately before a paid provider call.
+function acquireCallSlot(kind, videoId) {
+  return withRateLimitLock(async () => {
+    const now = Date.now();
+    const state = await loadRateState(now);
+    assertAllowed(state, kind, videoId, now);
+    recordCall(state, kind, videoId, now);
+    await saveRateState(state);
+  });
 }
 
 function checkAnalysisCooldown(videoId) {
-  checkGlobalRateLimit();
-  if (!videoId) return; // no id to key on (shouldn't happen) — don't block
-  const last = recentAnalysisAt.get(videoId);
-  const now = Date.now();
-  if (last && now - last < ANALYSIS_COOLDOWN_MS) {
-    throw new Error('Please wait a few seconds before re-analyzing the same video again.');
-  }
-  recentAnalysisAt.set(videoId, now);
-  // Keep the map from growing unbounded across a long-lived worker session.
-  if (recentAnalysisAt.size > 200) {
-    const oldestKey = [...recentAnalysisAt.entries()].sort((a, b) => a[1] - b[1])[0][0];
-    recentAnalysisAt.delete(oldestKey);
-  }
+  return acquireCallSlot('analysis', videoId);
 }
 
-// Same burst-guard pattern as checkAnalysisCooldown, on its own map/key
-// namespace so a rapid Reddit-validate click can't be starved by (or
-// itself starve) the main analysis cooldown, and vice versa. A slightly
-// longer window than the main analysis cooldown since a single Reddit
-// validation is itself 1 search + up to 3 thread fetches + 1 LLM call —
-// more moving parts worth debouncing more generously.
-const REDDIT_COOLDOWN_MS = 8000;
-const recentRedditAt = new Map();
-
-// A failed LLM query-builder call (see buildRedditQueryWithLLM) gets its own,
-// longer cooldown before the user can retry — distinct from the normal
-// REDDIT_COOLDOWN_MS debounce above, which is about not double-firing a
-// *successful* flow. A query-builder failure is usually a transient API/key
-// problem, and immediately hammering "retry" burns another paid LLM call on
-// the same likely-to-fail request.
-const REDDIT_QUERY_FAILURE_COOLDOWN_MS = 30000;
-const recentRedditQueryFailureAt = new Map();
-
 function checkRedditCooldown(videoId) {
-  checkGlobalRateLimit();
-  if (!videoId) return;
-  const key = 'reddit_' + videoId;
-  const now = Date.now();
-
-  const failKey = 'redditqfail_' + videoId;
-  const lastFail = recentRedditQueryFailureAt.get(failKey);
-  if (lastFail && now - lastFail < REDDIT_QUERY_FAILURE_COOLDOWN_MS) {
-    const remainingSec = Math.ceil((REDDIT_QUERY_FAILURE_COOLDOWN_MS - (now - lastFail)) / 1000);
-    throw new Error(`Reddit search-query lookup failed last time — please wait ${remainingSec}s before retrying.`);
-  }
-
-  const last = recentRedditAt.get(key);
-  if (last && now - last < REDDIT_COOLDOWN_MS) {
-    throw new Error('Please wait a few seconds before re-validating the same video again.');
-  }
-  recentRedditAt.set(key, now);
-  if (recentRedditAt.size > 200) {
-    const oldestKey = [...recentRedditAt.entries()].sort((a, b) => a[1] - b[1])[0][0];
-    recentRedditAt.delete(oldestKey);
-  }
+  return acquireCallSlot('reddit', videoId);
 }
 
 function recordRedditQueryFailure(videoId) {
-  if (!videoId) return;
-  recentRedditQueryFailureAt.set('redditqfail_' + videoId, Date.now());
+  if (typeof videoId !== 'string' || !YOUTUBE_VIDEO_ID_RE.test(videoId)) return Promise.resolve();
+  return withRateLimitLock(async () => {
+    const now = Date.now();
+    const state = await loadRateState(now);
+    state.redditFail[videoId] = now;
+    await saveRateState(state);
+  });
 }
 
 function clearRedditQueryFailure(videoId) {
-  if (!videoId) return;
-  recentRedditQueryFailureAt.delete('redditqfail_' + videoId);
+  if (typeof videoId !== 'string' || !YOUTUBE_VIDEO_ID_RE.test(videoId)) return Promise.resolve();
+  return withRateLimitLock(async () => {
+    const state = await loadRateState(Date.now());
+    delete state.redditFail[videoId];
+    await saveRateState(state);
+  });
 }
 
 async function getSettings() {
@@ -1452,7 +1494,7 @@ async function validateWithReddit(meta) {
     throw new Error('No crowd pick to check — Reddit validation requires a top_recommendation from the existing analysis.');
   }
 
-  checkRedditCooldown(meta.videoId);
+  await checkRedditCooldown(meta.videoId); // the query-builder call below is always paid
 
   // Step 1: ask the model for the Reddit search query itself (see
   // buildRedditQueryWithLLM above). A failure here means no query was ever
@@ -1464,10 +1506,10 @@ async function validateWithReddit(meta) {
   try {
     queryOutcome = await buildRedditQueryWithLLM(title, ytResult, settings);
   } catch (err) {
-    recordRedditQueryFailure(meta.videoId);
+    await recordRedditQueryFailure(meta.videoId);
     throw new Error(`Could not determine a Reddit search query: ${err.message || err}`);
   }
-  clearRedditQueryFailure(meta.videoId);
+  await clearRedditQueryFailure(meta.videoId);
 
   const evidence = await gatherRedditEvidence(title, queryOutcome.query);
   const pricing = await getPricing(settings.provider || 'openai');
@@ -1972,7 +2014,6 @@ async function analyzeClaim(title, comments, meta = {}) {
     throw new Error('No API key set. Open the extension options to add one.');
   }
   requireModel(settings);
-  checkAnalysisCooldown(meta.videoId); // throws if called again too soon for the same video
 
   // If this call carries a human correction, grab whatever's currently
   // cached for this video BEFORE we overwrite it below — that's the "prior"
@@ -2027,6 +2068,10 @@ async function analyzeClaim(title, comments, meta = {}) {
       newGuidanceRule: null
     });
   }
+
+  // Paid call ahead: only now check and record the rate limits, so the
+  // free below-floor path above consumes nothing.
+  await checkAnalysisCooldown(meta.videoId);
 
   let outcome;
   if (provider === 'anthropic') outcome = await callAnthropic(cfg, system, user);
@@ -2275,7 +2320,7 @@ async function analyzeVibes(title, comments, meta = {}) {
     throw new Error('No API key set. Open the extension options to add one.');
   }
   requireModel(settings);
-  checkAnalysisCooldown(meta.videoId); // same burst guard as the consensus path, same key space (one call per video either way)
+  await checkAnalysisCooldown(meta.videoId); // same burst guard as the consensus path, same key space (one call per video either way); vibes always makes a paid call
 
   const sendLimit = resolveSendLimit(settings, meta.totalCommentCount);
   const { system, user, selectedComments, totalFetched } = buildVibesPrompt(title, comments, sendLimit, {
@@ -2410,10 +2455,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // Reject any videoId that isn't a real YouTube ID shape before it's ever
   // used downstream as a cache/cooldown/storage key — closes off both the
-  // cost-abuse spoofing path (see checkGlobalRateLimit) and the
+  // cost-abuse spoofing path (see acquireCallSlot) and the
   // prototype-pollution-shaped key risk (e.g. "__proto__") from an
-  // untrusted payload field.
-  const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+  // untrusted payload field. (YOUTUBE_VIDEO_ID_RE is top-level; the rate
+  // limiter re-checks it and also rejects a missing id.)
   if (msg?.payload && 'videoId' in msg.payload && msg.payload.videoId != null) {
     if (!YOUTUBE_VIDEO_ID_RE.test(String(msg.payload.videoId))) {
       sendResponse({ ok: false, error: 'Invalid video id.' });

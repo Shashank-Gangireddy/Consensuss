@@ -7,8 +7,10 @@ const nodeCrypto = require('node:crypto');
 // a controllable fetch mock, and real crypto.randomUUID — so tests call
 // the SAME functions (analyzeClaim, checkGlobalRateLimit, buildPrompt,
 // callOpenAI, etc.) the real service worker runs, not reimplementations.
-function loadBackground({ fetchImpl, extensionId } = {}) {
-  const { chrome, messageListeners, storageLocal } = makeFakeChrome({ extensionId });
+// Pass `storageSession` (from a previous loadBackground() result) to
+// simulate an MV3 service-worker restart: fresh globals, same session area.
+function loadBackground({ fetchImpl, extensionId, storageSession } = {}) {
+  const { chrome, messageListeners, storageLocal, storageSession: session } = makeFakeChrome({ extensionId, storageSession });
   let currentFetch = fetchImpl || defaultFetchStub;
 
   const fetchProxy = (...args) => currentFetch(...args);
@@ -26,6 +28,7 @@ function loadBackground({ fetchImpl, extensionId } = {}) {
     chrome,
     messageListeners,
     storageLocal,
+    storageSession: session,
     setFetch(fn) {
       currentFetch = fn;
     },

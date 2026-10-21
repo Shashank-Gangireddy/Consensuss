@@ -39,6 +39,14 @@ together with 3.9.1, which was never pushed on its own.
   copy sent in the message.
 
 **Content script**
+- Fixed analyzing a video after in-app navigation using the previous
+  video's comments (identical counts for two different videos). The page
+  bridge now reads YouTube's live page data, tags what it publishes with
+  the video id it belongs to, and the content script ignores data for any
+  other video. That covers the comment tokens and the category/tags. If
+  no matching data shows up within about 4 seconds it falls back to
+  scrolling the page, and that fallback skips comment threads whose link
+  points at a different video.
 - One shared single-flight lock (`runExclusive`) for the badge, popup,
   dashboard redo and scrape triggers, replacing four copied status checks.
   It is released on navigation and on errors, so a failed scrape no longer
@@ -71,7 +79,7 @@ together with 3.9.1, which was never pushed on its own.
 - `minimum_chrome_version` set to 102 (needed for `storage.session`).
 
 **Tests**
-- Suite goes from 81 to 176 tests. Regex checks on source code in the
+- Suite goes from 81 to 185 tests. Regex checks on source code in the
   flicker, rating and security tests (HTML escaping, synthetic badge clicks,
   postMessage origin checks, sender.id check) were replaced with behaviour
   tests, and each new test was confirmed to fail without its fix. A failing

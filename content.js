@@ -289,28 +289,55 @@
     });
   }
 
-  // Primary: poll the DOM attribute the bridge keeps published, with a
-  // fresh-publish nudge up front. Falls back to the postMessage RPC (with
-  // its own retry) only if the attribute never yields usable data — covers
-  // the unlikely case of something blocking dataset writes.
-  async function getYtContext() {
-    requestFreshPublish();
-    const delays = [0, 60, 150, 300, 500, 800, 1200, 1800];
+  // Ownership check: a payload is only usable if the bridge says its
+  // initialData (comment tokens) belongs to the video being analyzed.
+  // After SPA navigation the attribute holds the PREVIOUS video's context
+  // until the bridge republishes; accepting it fetched that video's
+  // comments for the new one.
+  function payloadBelongsTo(payload, expectedVideoId) {
+    return !!(payload && expectedVideoId && payload.videoId === expectedVideoId);
+  }
+
+  // Primary: poll the DOM attribute the bridge keeps published, nudging a
+  // fresh publish on every iteration, until a payload for expectedVideoId
+  // shows up (~4s total). Falls back to the postMessage RPC only if the
+  // attribute never yielded any payload at all (something blocking dataset
+  // writes). If payloads kept arriving for a different video, the RPC
+  // would read the same stale data, so we skip it and throw; the caller
+  // then falls back to DOM scrolling.
+  async function getYtContext(expectedVideoId) {
+    if (!expectedVideoId) throw new Error('No video id to bind page context to');
+    const delays = [0, 50, 100, 200, 300, 450, 600, 800, 1000];
     let lastError = null;
+    let sawOtherVideo = null;
     for (let i = 0; i < delays.length; i++) {
+      requestFreshPublish();
       if (delays[i]) await sleep(delays[i]);
       const ctx = readContextFromDom();
       if (ctx) {
-        if (ctx.payload) return ctx.payload;
-        if (ctx.error) lastError = ctx.error;
+        if (ctx.payload) {
+          if (payloadBelongsTo(ctx.payload, expectedVideoId)) return ctx.payload;
+          sawOtherVideo = ctx.payload.videoId || 'unknown';
+        } else if (ctx.error) {
+          lastError = ctx.error;
+        }
       }
     }
 
+    if (sawOtherVideo) {
+      throw new Error(`Page context belongs to a different video (${sawOtherVideo}, expected ${expectedVideoId})`);
+    }
+
+    let payload;
     try {
-      return await getYtContextOnce(1500);
+      payload = await getYtContextOnce(1500);
     } catch (err) {
       throw new Error(lastError || (err && err.message) || 'Timed out waiting for page context (bridge not ready)');
     }
+    if (!payloadBelongsTo(payload, expectedVideoId)) {
+      throw new Error(`Page context belongs to a different video (${(payload && payload.videoId) || 'unknown'}, expected ${expectedVideoId})`);
+    }
+    return payload;
   }
 
   // Recursively walk an object/array, yielding every value found under `key`.
@@ -551,9 +578,12 @@
   // abandoned mid-flight (user navigated away) unwinds via StaleAbortError
   // as soon as possible rather than continuing to burn network calls for a
   // video that's no longer the active one.
-  async function fetchBalancedCommentsViaApi(targetPerPool, ctx, onProgress, isStale) {
+  async function fetchBalancedCommentsViaApi(targetPerPool, ctx, onProgress, isStale, expectedVideoId) {
     if (!ctx || !ctx.apiKey || !ctx.context) {
       throw new Error('Could not read YouTube page context (ytcfg unavailable)');
+    }
+    if (!payloadBelongsTo(ctx, expectedVideoId)) {
+      throw new Error('Page context does not belong to the current video');
     }
 
     let { topToken, newestToken, totalCommentCount } = findCommentSortTokens(ctx.initialData);
@@ -566,7 +596,7 @@
         requestFreshPublish();
         await sleep(delay);
         const fresh = readContextFromDom();
-        if (fresh && fresh.payload && fresh.payload.initialData) {
+        if (fresh && fresh.payload && fresh.payload.initialData && payloadBelongsTo(fresh.payload, expectedVideoId)) {
           const tokens = findCommentSortTokens(fresh.payload.initialData);
           topToken = tokens.topToken;
           newestToken = tokens.newestToken;
@@ -637,10 +667,29 @@
   // DOM-scroll fallback (original approach)
   // ---------------------------------------------------------------------
 
-  function scrapeVisibleComments() {
+  // Each comment thread's timestamp links to its permalink
+  // (/watch?v=<video>&lc=<comment>). Right after SPA navigation the
+  // previous video's threads can still be in the DOM; that link is a
+  // cheap, world-independent way to tell whose comment it is. Threads
+  // without such a link are kept (unknown layout) rather than dropped.
+  function threadVideoId(thread) {
+    const link = thread.querySelector('a[href*="lc="]');
+    if (!link) return null;
+    try {
+      return new URL(link.getAttribute('href'), location.origin).searchParams.get('v');
+    } catch {
+      return null;
+    }
+  }
+
+  function scrapeVisibleComments(expectedVideoId) {
     const threads = document.querySelectorAll('ytd-comment-thread-renderer');
     const out = [];
     threads.forEach(thread => {
+      if (expectedVideoId) {
+        const owner = threadVideoId(thread);
+        if (owner && owner !== expectedVideoId) return;
+      }
       const textEl = thread.querySelector('#content-text');
       const likesEl = thread.querySelector('#vote-count-middle');
       if (textEl && textEl.textContent.trim()) {
@@ -653,17 +702,17 @@
     return out;
   }
 
-  async function fetchCommentsViaDomScroll(target, onProgress, isStale) {
+  async function fetchCommentsViaDomScroll(target, onProgress, isStale, expectedVideoId) {
     window.scrollTo({ top: Math.min(1400, document.body.scrollHeight), behavior: 'instant' });
     await sleep(600);
 
     let attempts = 0;
-    let comments = scrapeVisibleComments();
+    let comments = scrapeVisibleComments(expectedVideoId);
     while (comments.length < target && attempts < 25) {
       if (isStale && isStale()) throw new StaleAbortError();
       window.scrollBy({ top: 1200, behavior: 'instant' });
       await sleep(500);
-      comments = scrapeVisibleComments();
+      comments = scrapeVisibleComments(expectedVideoId);
       attempts++;
       if (onProgress) onProgress(comments.length);
     }
@@ -709,11 +758,16 @@
     // Grab page context once and reuse it for both free metadata (category/
     // tags — no LLM cost) and the comments call. If this fails we still fall
     // through to DOM scraping for comments; category/keywords just stay null.
+    //
+    // Everything read from the page context is bound to the video id this
+    // scrape started for: comment tokens via payload.videoId (checked in
+    // getYtContext), category/keywords/description via payload.playerVideoId.
+    const expectedVideoId = state.videoId;
     let ctx = null;
     try {
-      ctx = await getYtContext();
+      ctx = await getYtContext(expectedVideoId);
       assertFresh(gen);
-      if (ctx) {
+      if (ctx && ctx.playerVideoId === expectedVideoId) {
         state.category = ctx.category || null;
         state.keywords = ctx.keywords || [];
         state.description = ctx.description || '';
@@ -730,7 +784,7 @@
         if (isStale()) return; // don't paint progress onto a different video's badge
         state.progressCount = topN + newestN;
         updateBadge();
-      }, isStale);
+      }, isStale, expectedVideoId);
       assertFresh(gen);
       state.comments = comments;
       state.topCount = topCount;
@@ -754,7 +808,7 @@
           if (isStale()) return;
           state.progressCount = count;
           updateBadge();
-        }, isStale);
+        }, isStale, expectedVideoId);
       } finally {
         if (!isStale()) window.scrollTo({ top: startY, behavior: 'instant' });
       }

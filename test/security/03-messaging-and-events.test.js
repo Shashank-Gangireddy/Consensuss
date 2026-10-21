@@ -199,7 +199,7 @@ test('synthetic-ui-event-spoofing: content.js YCR_YT_CONTEXT reply listener igno
   assert.ok(request, 'content.js must fall back to the YCR_GET_YT_CONTEXT RPC');
 
   const reply = (category, opts) => w.dispatchEvent(new w.MessageEvent('message', {
-    data: { type: 'YCR_YT_CONTEXT', requestId: request.requestId, payload: { apiKey: 'k', context: {}, initialData: makeInitialData({ topToken: TOK, newestToken: TOK }), category, keywords: [] }, error: null },
+    data: { type: 'YCR_YT_CONTEXT', requestId: request.requestId, payload: { videoId: vid('pm1'), playerVideoId: vid('pm1'), apiKey: 'k', context: {}, initialData: makeInitialData({ topToken: TOK, newestToken: TOK }), category, keywords: [] }, error: null },
     ...opts,
   }));
   reply('FORGED_ORIGIN', { origin: EVIL_ORIGIN, source: w });

@@ -282,6 +282,8 @@ test('refresh+reanalyze+switch: re-analyzing a video after a page refresh (long 
 
   // User navigates away to video B WHILE A's re-analysis fetch is pending.
   h.navigateTo(videoB, 'Video B Title');
+  // The bridge republishes on yt-navigate-finish; B's context is now B's.
+  h.seedYtContext({ topToken: T30, newestToken: T30 });
   await h.tick(10);
 
   // User immediately analyzes B. B's chain issues its own fetches on top of
@@ -387,6 +389,7 @@ test('single-flight: navigating mid-run releases the lock so the new video can b
   assert.equal(h.pendingFetches.length, 1, 'A\'s fetch is in flight (lock held)');
 
   h.navigateTo(vid('sfn2'), 'Lock B');
+  h.seedYtContext({ topToken: T30, newestToken: T30 }); // bridge republishes for B
   await h.tick(10);
 
   const runB = h.sendRuntimeMessage({ type: 'SCRAPE_COMMENTS', target: 10 });

@@ -226,8 +226,19 @@ async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Ti
     },
     // Seeds the DOM attribute page-bridge.js would normally publish, so
     // getYtContext() resolves immediately without any postMessage RPC.
-    seedYtContext({ topToken, newestToken, category = null, keywords = [] } = {}) {
+    //
+    // videoId / playerVideoId mirror what the bridge publishes: the video
+    // the initialData (comment tokens) belongs to, and the video the
+    // player response (category/keywords) belongs to. Both default to the
+    // video currently in the URL, i.e. a bridge that is up to date.
+    // Pass a different id to simulate a stale publish after SPA nav.
+    seedYtContext({ topToken, newestToken, category = null, keywords = [], videoId, playerVideoId } = {}) {
+      const current = new window.URL(window.location.href).searchParams.get('v');
+      if (videoId === undefined) videoId = current;
+      if (playerVideoId === undefined) playerVideoId = videoId;
       const payload = {
+        videoId,
+        playerVideoId,
         apiKey: 'fake-api-key',
         context: {},
         initialData: makeInitialData({ topToken, newestToken }),
@@ -236,6 +247,11 @@ async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Ti
         description: '',
       };
       window.document.documentElement.dataset.ycrContext = JSON.stringify({ payload });
+    },
+    // Publishes a context that belongs to `videoId` (tokens, category and
+    // keywords all bound to that video), regardless of the current URL.
+    publishContextFor(videoId, opts = {}) {
+      harness.seedYtContext({ ...opts, videoId, playerVideoId: opts.playerVideoId === undefined ? videoId : opts.playerVideoId });
     },
     navigateTo(newVideoId, newTitle) {
       // Update the title DOM BEFORE navigating (mirrors YouTube's own

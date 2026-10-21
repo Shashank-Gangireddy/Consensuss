@@ -4,6 +4,69 @@ All notable changes to the Consensus extension are logged here. Bump the
 version in `manifest.json` alongside every entry — the Chrome Web Store
 rejects a re-upload with an unchanged version number.
 
+## [3.9.2] - 2026-10-21
+Follow-up to 3.9.1. A review of the earlier bug fixes found several that
+patched symptoms or could still fail, so this release reworks them. Ships
+together with 3.9.1, which was never pushed on its own.
+
+**Rating logic**
+- A missing or misspelled verdict now fails the analysis instead of quietly
+  becoming "Insufficient Evidence". Same rule the 3.9.1 rating fix applied.
+- Ratings must be a number from 1 to 10. Values like "0x7", 0 or 15 are
+  rejected instead of being clamped into something that looks real.
+- "Insufficient Evidence" now means no rating at all (`rating: null`),
+  decided once in the background. No guidance penalty is applied to it, and
+  the badge, popup, dashboard and CSV export show no number. Old history
+  entries with a stored number are handled the same way.
+- Videos with fewer than 6 usable comments no longer cost an API call. They
+  get a rotating message instead ("Gang, atp just watch it through lmfao"
+  and nine others) plus a line saying how many comments were usable. A
+  redo with a note on one of these videos still turns the note into a
+  guidance rule.
+
+**Recommendations and Reddit**
+- New `formats.js` holds the per-format recommendation rules, shared by the
+  background and the popup instead of two hand-synced copies that had
+  already drifted. News/Commentary, Entertainment/Vlog and Other videos can
+  now use "Check against Reddit" when they have a recommendation, matching
+  what the prompt asks the model for. A test checks the rules against the
+  prompt text.
+- Reddit validation reads the analysis cached for that video and ignores the
+  copy sent in the message.
+
+**Content script**
+- One shared single-flight lock (`runExclusive`) for the badge, popup,
+  dashboard redo and scrape triggers, replacing four copied status checks.
+  It is released on navigation and on errors, so a failed scrape no longer
+  leaves a video stuck on "already in progress".
+- The badge observer re-attaches when YouTube swaps the title container,
+  which the 3.9.1 version could not detect.
+- Title retries run once per video instead of on every 1s poll.
+- After the DOM-scroll comment fallback, the page jumps straight back to
+  where you were. The old smooth-scroll, 2s poll and forced jump to the top
+  are gone.
+- Removed a `history.pushState` hook that never ran (it lived in the
+  isolated world).
+
+**Security and limits**
+- Untrusted text going into prompts (comments, Reddit threads, titles,
+  notes) has `<` and `>` replaced, so a comment can't close the
+  "untrusted" block early. Reddit evidence is now wrapped as untrusted too.
+- Rate limits are checked and recorded in one serialized step, only before
+  real paid calls, and stored in `chrome.storage.session` so a service
+  worker restart no longer resets them. Requests without a valid video ID
+  are rejected.
+- Anthropic's required output limit is now a named constant (4096). OpenAI
+  and Gemini stay uncapped on purpose: their limits count reasoning or
+  thinking tokens, and a cap broke thinking models during review.
+- `minimum_chrome_version` set to 102 (needed for `storage.session`).
+
+**Tests**
+- Suite goes from 81 to 155 tests. Regex checks on source code in the
+  flicker and rating tests were replaced with behaviour tests, and each new
+  test was confirmed to fail without its fix. A failing content-script test
+  no longer hangs `npm test`.
+
 ## [3.9.1] - 2026-09-15
 - **Fixed cross-video race condition**: comments/results from one video
   could leak into another when an async scrape or analysis was still in

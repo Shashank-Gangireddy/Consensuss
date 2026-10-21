@@ -1035,6 +1035,41 @@
   //      we last rendered — this is the ultimate fallback and guarantees we
   //      can never get permanently stuck on a stale video, regardless of
   //      which YouTube build/event quirk is in play.
+  // Title confirmation: on a fresh SPA video swap YouTube updates the URL
+  // before the title DOM/tab title, so the first getTitle() read can still
+  // be the PREVIOUS video's title (non-empty, so a plain "!state.title"
+  // check would accept it). Each candidate is compared to lastConfirmedTitle
+  // and only accepted once it differs — or on the last attempt, whatever is
+  // there. One chain per stateGeneration: checkForNavigation() runs on every
+  // 1s poll and every YouTube navigate event, and must not stack chains.
+  const TITLE_RETRY_DELAYS = [0, 200, 400, 700, 1100, 1600, 2300, 3200];
+  let titleRetryGen = -1;     // generation whose chain has been scheduled
+  let titleConfirmedGen = -1; // generation whose title has been confirmed
+  function scheduleTitleConfirmation(gen) {
+    if (titleRetryGen === gen) return;
+    titleRetryGen = gen;
+    TITLE_RETRY_DELAYS.forEach((delay, i) => {
+      setTimeout(() => {
+        if (gen !== stateGeneration) return; // navigated meanwhile; abandon this chain
+        if (titleConfirmedGen === gen) return; // already confirmed by an earlier attempt
+        const isLast = i === TITLE_RETRY_DELAYS.length - 1;
+        const candidate = getTitle();
+        if (!candidate) {
+          // No title at all by the final attempt: allow the next poll to
+          // re-arm one more chain rather than leaving the title blank.
+          if (isLast) titleRetryGen = -1;
+          return;
+        }
+        if (candidate !== lastConfirmedTitle || isLast) {
+          state.title = candidate;
+          lastConfirmedTitle = candidate;
+          titleConfirmedGen = gen;
+          updateBadge();
+        }
+      }, delay);
+    });
+  }
+
   function checkForNavigation() {
     if (!isWatchPage()) {
       if (state.videoId !== null || document.getElementById('ycr-badge')) {
@@ -1050,34 +1085,7 @@
       removeBadge(); // drop the old video's badge immediately, don't let it linger
       resetState();
     }
-    // Always (re)try grabbing the title if we don't have a *confirmed* one
-    // yet. On a fresh SPA video swap, YouTube updates the URL before it
-    // updates the title DOM/tab title — so a getTitle() call made right
-    // after isNewVideo fires can (and often does) still read back the
-    // PREVIOUS video's title text. That's a non-empty, truthy string, so a
-    // naive "!state.title" check would wrongly treat it as loaded and never
-    // look again, leaving the badge stuck on the old title. Guard against
-    // that by comparing each candidate to lastConfirmedTitle (the title
-    // that was showing before this navigation) and only accepting it once
-    // it differs — or, if nothing distinct shows up in time, accepting
-    // whatever's there on the last attempt rather than leaving it blank.
-    if (!state.title || state.title === lastConfirmedTitle) {
-      const attempts = [0, 200, 400, 700, 1100, 1600, 2300, 3200];
-      attempts.forEach((delay, i) => {
-        setTimeout(() => {
-          if (state.videoId !== vid) return; // navigated again meanwhile; abandon this chain
-          if (state.title && state.title !== lastConfirmedTitle) return; // already confirmed by an earlier/faster attempt
-          const candidate = getTitle();
-          if (!candidate) return;
-          const isLast = i === attempts.length - 1;
-          if (candidate !== lastConfirmedTitle || isLast) {
-            state.title = candidate;
-            lastConfirmedTitle = candidate;
-            updateBadge();
-          }
-        }, delay);
-      });
-    }
+    scheduleTitleConfirmation(stateGeneration);
     if (isNewVideo || !document.getElementById('ycr-badge')) {
       updateBadge();
     }

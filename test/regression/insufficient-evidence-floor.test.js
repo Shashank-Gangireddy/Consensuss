@@ -99,6 +99,24 @@ test('insufficient-floor: consecutive low-comment videos cycle through the quips
   assert.equal(storageLocal._dump().quirkIndex, 1);
 });
 
+test('insufficient-floor: concurrent quip picks are serialized (different messages, index advances by 2)', async () => {
+  const { context, storageLocal } = await setup({ quirkIndex: 3 });
+  const [a, b] = await Promise.all([context.nextQuirkyLowCommentMessage(), context.nextQuirkyLowCommentMessage()]);
+  assert.notEqual(a, b);
+  assert.deepEqual([a, b].sort(), [EXPECTED_QUIPS[3], EXPECTED_QUIPS[4]].sort());
+  assert.equal(storageLocal._dump().quirkIndex, 5);
+});
+
+test('insufficient-floor: a failed quip storage read does not wedge later picks', async () => {
+  const { context, chrome, storageLocal } = await setup({ quirkIndex: 0 });
+  const realGet = chrome.storage.local.get;
+  chrome.storage.local.get = async () => { throw new Error('storage down'); };
+  await assert.rejects(context.nextQuirkyLowCommentMessage(), /storage down/);
+  chrome.storage.local.get = realGet;
+  assert.equal(await context.nextQuirkyLowCommentMessage(), EXPECTED_QUIPS[0]);
+  assert.equal(storageLocal._dump().quirkIndex, 1);
+});
+
 test('insufficient-floor: zero comments also short-circuits (no provider call)', async () => {
   const { context, fetchCalls } = await setup();
   const result = await context.analyzeClaim('t', [], { videoId: 'abcdefghijk' });

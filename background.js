@@ -112,12 +112,21 @@ const QUIRKY_LOW_COMMENT_MESSAGES = [
   "Zero lore in the comments. You're going in raw.",
 ];
 
-async function nextQuirkyLowCommentMessage() {
-  const n = QUIRKY_LOW_COMMENT_MESSAGES.length;
-  const { quirkIndex } = await chrome.storage.local.get('quirkIndex');
-  const i = Number.isInteger(quirkIndex) && quirkIndex >= 0 ? quirkIndex % n : 0;
-  await chrome.storage.local.set({ quirkIndex: (i + 1) % n });
-  return QUIRKY_LOW_COMMENT_MESSAGES[i];
+// The quirkIndex read-modify-write is serialized through its own promise
+// chain (same shape as withRateLimitLock) so concurrent below-floor
+// analyses each get a different, consecutive message instead of both
+// reading the same index. A rejected step must not wedge the chain.
+let quirkChain = Promise.resolve();
+function nextQuirkyLowCommentMessage() {
+  const run = quirkChain.then(async () => {
+    const n = QUIRKY_LOW_COMMENT_MESSAGES.length;
+    const { quirkIndex } = await chrome.storage.local.get('quirkIndex');
+    const i = Number.isInteger(quirkIndex) && quirkIndex >= 0 ? quirkIndex % n : 0;
+    await chrome.storage.local.set({ quirkIndex: (i + 1) % n });
+    return QUIRKY_LOW_COMMENT_MESSAGES[i];
+  });
+  quirkChain = run.catch(() => {});
+  return run;
 }
 
 // Exactly the verdict list in buildPrompt()'s JSON schema (a test pins the two together).

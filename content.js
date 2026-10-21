@@ -118,7 +118,33 @@
   function resetState() {
     state = freshState();
     stateGeneration++;
+    // Navigation releases the single-flight lock: the old generation's run
+    // (if any) aborts on its next assertFresh(), and the new video must be
+    // analyzable immediately rather than waiting for that unwind.
+    inFlight = null;
     return state;
+  }
+
+  // ---------------------------------------------------------------------
+  // Single-flight lock shared by the badge click and every message handler
+  // that scrapes/analyzes (SCRAPE_COMMENTS, ANALYZE, REDO_WITH_NOTE). One
+  // run per generation; released in `finally` (success or error) and by
+  // resetState() on navigation. Returns null if a run is already in flight
+  // for this generation — callers report "already in progress".
+  // ---------------------------------------------------------------------
+  let inFlight = null; // { gen, promise }
+  function runExclusive(fn) {
+    if (inFlight && inFlight.gen === stateGeneration) return null;
+    const gen = stateGeneration;
+    const promise = (async () => {
+      try {
+        return await fn(gen);
+      } finally {
+        if (inFlight && inFlight.promise === promise) inFlight = null;
+      }
+    })();
+    inFlight = { gen, promise };
+    return promise;
   }
 
   function freshState() {
@@ -127,6 +153,7 @@
       title: '',
       url: location.href,
       comments: [],
+      progressCount: 0, // live "comments read so far" count shown on the badge while scraping
       topCount: 0,    // how many of `comments` came from the "Top" (like-ranked) pool
       newestCount: 0, // how many came from the "Newest" (chronological) pool
       status: 'idle', // idle | scraping | analyzing | done | error
@@ -652,20 +679,24 @@
 
   async function scrapeComments(targetPerPool = 40, gen = stateGeneration) {
     const isStale = () => stateGeneration !== gen;
+    try {
+      return await scrapeCommentsInner(targetPerPool, gen, isStale);
+    } catch (err) {
+      // A non-stale failure must not leave the badge stuck on "scraping".
+      if (!(err instanceof StaleAbortError) && !isStale()) {
+        state.status = 'error';
+        state.error = String((err && err.message) || err);
+        updateBadge();
+      }
+      throw err;
+    }
+  }
 
+  async function scrapeCommentsInner(targetPerPool, gen, isStale) {
     assertFresh(gen);
     state.status = 'scraping';
     state.comments = [];
-    // Reset here too (not just in resetState()) — badgeProgressText is a
-    // module-level variable OUTSIDE `state` (see its own declaration
-    // comment), so it isn't cleared by state = freshState(). Without this,
-    // a stale "Reading comments… (137)" string from an abandoned scrape of
-    // a PREVIOUS video could still be showing when a fresh scrape for the
-    // CURRENT video starts, until/unless the DOM-scroll fallback path
-    // happens to overwrite it — the API path (the common case) never
-    // touches badgeProgressText at all, so it could otherwise persist for
-    // the entire scrape.
-    badgeProgressText = '';
+    state.progressCount = 0;
     updateBadge();
 
     // Grab page context once and reuse it for both free metadata (category/
@@ -690,7 +721,7 @@
       if (!ctx) throw new Error('No page context available');
       const { comments, topCount, newestCount, totalCommentCount } = await fetchBalancedCommentsViaApi(targetPerPool, ctx, (topN, newestN) => {
         if (isStale()) return; // don't paint progress onto a different video's badge
-        state.comments = new Array(topN + newestN); // progress only; real array set below
+        state.progressCount = topN + newestN;
         updateBadge();
       }, isStale);
       assertFresh(gen);
@@ -708,7 +739,7 @@
       // possible here, so this stays a single pool, same as before.
       const comments = await fetchCommentsViaDomScroll(targetPerPool * 2, count => {
         if (isStale()) return;
-        badgeProgressText = `Reading comments… (${count})`;
+        state.progressCount = count;
         updateBadge();
       }, isStale);
       assertFresh(gen);
@@ -829,7 +860,6 @@
   }
 
   // ---- Badge UI ----
-  let badgeProgressText = '';
 
   function removeBadge() {
     const el = document.getElementById('ycr-badge');
@@ -892,7 +922,7 @@
     let title = badge.title; // preserved unless a branch below sets it explicitly
     if (state.status === 'scraping') {
       className += ' ycr-loading';
-      textContent = badgeProgressText || `Reading comments… (${state.comments.length})`;
+      textContent = `Reading comments… (${state.progressCount})`;
     } else if (state.status === 'analyzing') {
       className += ' ycr-loading';
       textContent = 'Rating claim…';
@@ -967,29 +997,24 @@
     // for any event created via dispatchEvent()/click() from JS, and can't
     // be spoofed by the dispatching script.
     if (event && event.isTrusted === false) return;
-    if (state.status === 'scraping' || state.status === 'analyzing') return;
     if (state.status === 'error') {
       alert('Consensus error: ' + state.error);
       return;
     }
-    // Capture the generation ONCE for this whole click-to-result flow and
-    // pass it through both calls explicitly, rather than letting each call
-    // independently default to "whatever's current when it starts" — if
-    // navigation happens between the scrape finishing and the analysis
-    // starting, this flow must abort as a whole, not silently re-target
-    // itself onto whatever video happens to be active by the time
-    // runAnalysis() is reached.
-    const gen = stateGeneration;
-    try {
+    // One generation for the whole click-to-result flow (see runExclusive):
+    // navigation between scrape and analysis aborts it as a whole.
+    const run = runExclusive(async gen => {
       if (!state.comments.length) {
         await scrapeComments(DEFAULT_FETCH_TARGET, gen);
       }
       await runAnalysis({}, gen);
+    });
+    if (!run) return; // already in progress
+    try {
+      await run;
     } catch (err) {
       if (!(err instanceof StaleAbortError)) throw err;
-      // Silently abandoned: the user navigated away mid-flow. Nothing to
-      // show — whatever video is now active either has its own idle badge
-      // already or will get one from checkForNavigation()/tryLoadFromCache().
+      // Silently abandoned: the user navigated away mid-flow.
     }
   }
 
@@ -1169,92 +1194,44 @@
       sendResponse({ ok: true, state });
       return;
     }
-    if (msg.type === 'SCRAPE_COMMENTS') {
-      // Single-flight guard: without this, a rapid double-trigger (e.g.
-      // the on-page badge click AND the popup's own Analyze/Scrape
-      // action landing close together for the SAME video/generation)
-      // would both pass the generation check below — same gen, no
-      // navigation happened — and interleave two independent
-      // scrapeComments() runs writing into the same state object at the
-      // same time. The stateGeneration guard only protects against
-      // cross-VIDEO contamination; this protects against concurrent
-      // same-video runs. Mirrors the check onBadgeClick() already applies.
-      if (state.status === 'scraping' || state.status === 'analyzing') {
-        sendResponse({ ok: false, error: 'An analysis is already in progress for this video.' });
+    // Scrape/analyze handlers share one single-flight lock with the badge
+    // click (runExclusive); a concurrent trigger for the same generation is
+    // rejected rather than run interleaved against the same state object.
+    const respondExclusive = (fn, busyMsg, staleMsg) => {
+      const run = runExclusive(fn);
+      if (!run) {
+        sendResponse({ ok: false, error: busyMsg });
         return true;
       }
-      const gen = stateGeneration;
-      scrapeComments(msg.target || DEFAULT_FETCH_TARGET, gen).then(() => {
-        sendResponse({ ok: true, state });
-      }).catch(err => {
-        if (err instanceof StaleAbortError) {
-          sendResponse({ ok: false, error: 'Navigated to a different video while scraping — please try again.' });
-        } else {
-          sendResponse({ ok: false, error: String(err.message || err) });
-        }
+      run.then(() => sendResponse({ ok: true, state })).catch(err => {
+        sendResponse({ ok: false, error: err instanceof StaleAbortError ? staleMsg : String(err.message || err) });
       });
       return true;
+    };
+    const BUSY = 'An analysis is already in progress for this video.';
+    if (msg.type === 'SCRAPE_COMMENTS') {
+      return respondExclusive(
+        gen => scrapeComments(msg.target || DEFAULT_FETCH_TARGET, gen),
+        BUSY,
+        'Navigated to a different video while scraping — please try again.'
+      );
     }
     if (msg.type === 'ANALYZE') {
-      // Same single-flight guard as SCRAPE_COMMENTS above — see that
-      // comment. This is the specific gap a naive fix could miss: the
-      // on-page badge's onBadgeClick() already had this check, but this
-      // message handler (what the POPUP's Analyze button drives) did
-      // not, so a badge click and a popup click landing close together
-      // for the same video could still race each other even after the
-      // cross-video generation guard was added.
-      if (state.status === 'scraping' || state.status === 'analyzing') {
-        sendResponse({ ok: false, error: 'An analysis is already in progress for this video.' });
-        return true;
-      }
-      const gen = stateGeneration;
-      (async () => {
-        try {
-          if (!state.comments.length) await scrapeComments(DEFAULT_FETCH_TARGET, gen);
-          await runAnalysis({}, gen);
-          sendResponse({ ok: true, state });
-        } catch (err) {
-          if (err instanceof StaleAbortError) {
-            sendResponse({ ok: false, error: 'Navigated to a different video mid-analysis — please try again.' });
-          } else {
-            sendResponse({ ok: false, error: String(err.message || err) });
-          }
-        }
-      })();
-      return true;
+      return respondExclusive(async gen => {
+        if (!state.comments.length) await scrapeComments(DEFAULT_FETCH_TARGET, gen);
+        await runAnalysis({}, gen);
+      }, BUSY, 'Navigated to a different video mid-analysis — please try again.');
     }
     if (msg.type === 'REDO_WITH_NOTE') {
       // Triggered from the dashboard after adding/editing a note on a past
-      // analysis. Always re-scrapes fresh comments (a stale in-memory set
-      // from a prior visit isn't good enough — the whole point is a genuine
-      // redo) and passes the note through as an explicit correction the
-      // model must address, plus a link back to the entry being corrected.
-      //
-      // Same single-flight guard as SCRAPE_COMMENTS/ANALYZE above. A redo
-      // is dispatched from the dashboard (a different extension page/tab
-      // context than the video tab), so it's easy for it to land while an
-      // ordinary analysis triggered from the badge/popup on the video tab
-      // itself is still running — without this check both would scrape
-      // and analyze concurrently into the same state object.
-      if (state.status === 'scraping' || state.status === 'analyzing') {
-        sendResponse({ ok: false, error: 'An analysis is already in progress for this video — please wait for it to finish before redoing.' });
-        return true;
-      }
-      const gen = stateGeneration;
-      (async () => {
-        try {
-          await scrapeComments(DEFAULT_FETCH_TARGET, gen);
-          await runAnalysis({ userNote: msg.userNote, redoOfId: msg.redoOfId }, gen);
-          sendResponse({ ok: true, state });
-        } catch (err) {
-          if (err instanceof StaleAbortError) {
-            sendResponse({ ok: false, error: 'Navigated to a different video mid-redo — please try again.' });
-          } else {
-            sendResponse({ ok: false, error: String(err.message || err) });
-          }
-        }
-      })();
-      return true;
+      // analysis. Always re-scrapes fresh comments (the whole point is a
+      // genuine redo) and passes the note through as an explicit correction
+      // the model must address, plus a link back to the entry being corrected.
+      return respondExclusive(async gen => {
+        await scrapeComments(DEFAULT_FETCH_TARGET, gen);
+        await runAnalysis({ userNote: msg.userNote, redoOfId: msg.redoOfId }, gen);
+      }, 'An analysis is already in progress for this video — please wait for it to finish before redoing.',
+      'Navigated to a different video mid-redo — please try again.');
     }
   });
 })();

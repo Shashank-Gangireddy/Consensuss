@@ -128,6 +128,18 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
     return d.promise;
   };
 
+  // ---- badge click capture ----
+  // onBadgeClick ignores untrusted (script-dispatched) events, and jsdom
+  // always marks dispatchEvent() events untrusted. Capture the handler
+  // content.js attaches to the badge so tests can invoke it with a
+  // trusted-shaped event, the way a real user click would arrive.
+  let badgeClickHandler = null;
+  const origAdd = window.EventTarget.prototype.addEventListener;
+  window.EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (type === 'click' && this && this.id === 'ycr-badge') badgeClickHandler = fn;
+    return origAdd.call(this, type, fn, opts);
+  };
+
   const scriptSrc = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
   window.eval(scriptSrc);
   // content.js's IIFE runs synchronously through checkForNavigation()'s
@@ -154,6 +166,12 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
         if (!listener) throw new Error('content.js has not registered an onMessage listener yet');
         listener(msg, sender, resolve);
       });
+    },
+    // Simulates a genuine user click on the on-page badge. Returns the
+    // handler's promise (onBadgeClick is async).
+    trustedBadgeClick() {
+      if (!badgeClickHandler) throw new Error('badge click handler not captured');
+      return badgeClickHandler({ isTrusted: true });
     },
     // Resolves the next pending sendMessage of a given type (FIFO within
     // that type) with `value`. Throws if none is queued — surfaces test

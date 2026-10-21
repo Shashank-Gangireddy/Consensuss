@@ -71,10 +71,11 @@ together with 3.9.1, which was never pushed on its own.
 - `minimum_chrome_version` set to 102 (needed for `storage.session`).
 
 **Tests**
-- Suite goes from 81 to 155 tests. Regex checks on source code in the
-  flicker and rating tests were replaced with behaviour tests, and each new
-  test was confirmed to fail without its fix. A failing content-script test
-  no longer hangs `npm test`.
+- Suite goes from 81 to 176 tests. Regex checks on source code in the
+  flicker, rating and security tests (HTML escaping, synthetic badge clicks,
+  postMessage origin checks, sender.id check) were replaced with behaviour
+  tests, and each new test was confirmed to fail without its fix. A failing
+  content-script test no longer hangs `npm test`.
 
 ## [3.9.1] - 2026-09-15
 - **Fixed cross-video race condition**: comments/results from one video

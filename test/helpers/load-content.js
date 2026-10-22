@@ -112,7 +112,7 @@ function deferred() {
 
 // Pass the node:test context as `t` so the harness closes itself when the
 // test ends, even if an assertion throws first.
-async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Title' } = {}) {
+async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Title', beforeLoad } = {}) {
   // Mirrors YouTube's nesting: the badge observer scopes to the title
   // anchor's parent (#above-the-fold), not document.body, so tests can
   // exercise that container being swapped out wholesale.
@@ -164,6 +164,10 @@ async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Ti
     if (type === 'click' && this && this.id === 'ycr-badge') badgeClickHandler = fn;
     return origAdd.call(this, type, fn, opts);
   };
+
+  // Optional hook to shape the page before content.js runs (e.g. leave a
+  // badge behind from an earlier, now-orphaned injection).
+  if (typeof beforeLoad === 'function') beforeLoad(window);
 
   const scriptSrc = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
   window.eval(scriptSrc);

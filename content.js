@@ -67,6 +67,26 @@
     return Math.round(num);
   }
 
+  // YouTube video IDs are always exactly 11 chars from this charset. Any
+  // other value (including attacker-supplied junk from a spoofed
+  // history.pushState navigation) is rejected here so it can never be used
+  // downstream as a cache/cooldown key — see checkForNavigation() and the
+  // security notes near ANALYSIS_COOLDOWN_MS in background.js.
+  // Declared before `state` below: freshState() calls getVideoId(), and a
+  // const read before its declaration throws (temporal dead zone) — that
+  // used to be swallowed by the catch, leaving the first state with no
+  // video id.
+  const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+  function getVideoId() {
+    try {
+      const v = new URL(location.href).searchParams.get('v');
+      return YOUTUBE_VIDEO_ID_RE.test(v || '') ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
   let state = freshState();
 
   // ---------------------------------------------------------------------
@@ -172,22 +192,6 @@
       cachedAt: null,      // timestamp of the cached analysis, when fromCache
       cacheChecked: false // whether a cache lookup has already been kicked off for this video
     };
-  }
-
-  // YouTube video IDs are always exactly 11 chars from this charset. Any
-  // other value (including attacker-supplied junk from a spoofed
-  // history.pushState navigation) is rejected here so it can never be used
-  // downstream as a cache/cooldown key — see checkForNavigation() and the
-  // security notes near ANALYSIS_COOLDOWN_MS in background.js.
-  const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-
-  function getVideoId() {
-    try {
-      const v = new URL(location.href).searchParams.get('v');
-      return YOUTUBE_VIDEO_ID_RE.test(v || '') ? v : null;
-    } catch {
-      return null;
-    }
   }
 
   function isWatchPage() {
@@ -1258,6 +1262,11 @@
   }
   ensureObserverScope();
 
+  // A badge already on the page at this point was left by an earlier
+  // injection (extension reloaded, then re-injected into this open tab);
+  // its click handler belongs to a dead script. Drop it so the first
+  // updateBadge() below mounts one this script owns.
+  removeBadge();
   checkForNavigation();
 
   // ---- Messaging with popup ----

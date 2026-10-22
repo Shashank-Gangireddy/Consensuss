@@ -867,7 +867,9 @@
           title: state.title,
           comments: state.comments,
           videoId: state.videoId,
-          url: location.href,
+          // Built from the bound video id: the address bar can already show
+          // the next video (YouTube moves the URL before we hear about it).
+          url: `https://www.youtube.com/watch?v=${encodeURIComponent(state.videoId)}`,
           category: state.category,
           keywords: state.keywords,
           totalCommentCount: state.totalCommentCount,

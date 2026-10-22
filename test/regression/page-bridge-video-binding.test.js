@@ -17,7 +17,10 @@ function watchData(videoId, token) {
   return { ...makeInitialData({ topToken: token, newestToken: token }), currentVideoEndpoint: { watchEndpoint: { videoId } } };
 }
 function playerResponse(videoId, category) {
-  return { videoDetails: { videoId, keywords: [category] }, microformat: { playerMicroformatRenderer: { category, description: { simpleText: 'd' + videoId } } } };
+  return {
+    videoDetails: { videoId, keywords: [category], title: 'Title of ' + videoId },
+    microformat: { playerMicroformatRenderer: { category, description: { simpleText: 'd' + videoId } } },
+  };
 }
 function republish(b) {
   b.dispatch({ type: 'YCR_REQUEST_PUBLISH' }, { origin: 'https://www.youtube.com', source: b.window });
@@ -72,4 +75,48 @@ test('bridge: a throwing page-manager getter does not break publishing', { timeo
   b.document.body.appendChild(pm);
   const p = republish(b);
   assert.equal(p.videoId, B);
+});
+
+// The published title is what content.js sends for analysis, so it must
+// come from the same player response playerVideoId names — never from the
+// page's <h1>, which lags SPA navigation.
+test('bridge: the published title comes from the live player response and is owned by playerVideoId', { timeout: 15000 }, (t) => {
+  const b = loadPageBridge({ t, url: `https://www.youtube.com/watch?v=${B}` });
+  b.window.ytInitialData = watchData(A, A_TOP);
+  b.window.ytInitialPlayerResponse = playerResponse(A, 'Education');
+  const player = b.document.createElement('div');
+  player.id = 'movie_player';
+  player.getPlayerResponse = () => playerResponse(B, 'Gaming');
+  b.document.body.appendChild(player);
+
+  const p = republish(b);
+  assert.equal(p.playerVideoId, B);
+  assert.equal(p.title, 'Title of ' + B, 'B\'s title must be published, not the stale A title');
+});
+
+test('bridge: a stale-only player response publishes its title under the OLD video id', { timeout: 15000 }, (t) => {
+  const b = loadPageBridge({ t, url: `https://www.youtube.com/watch?v=${B}` });
+  b.window.ytInitialPlayerResponse = playerResponse(A, 'Education');
+  const p = republish(b);
+  assert.equal(p.playerVideoId, A);
+  assert.equal(p.title, 'Title of ' + A, 'a stale title must stay labelled with the video it belongs to');
+});
+
+test('bridge: microformat title is used when videoDetails has none', { timeout: 15000 }, (t) => {
+  const b = loadPageBridge({ t, url: `https://www.youtube.com/watch?v=${B}` });
+  b.window.ytInitialPlayerResponse = {
+    videoDetails: { videoId: B },
+    microformat: { playerMicroformatRenderer: { category: 'Music', title: { simpleText: 'Microformat B' } } },
+  };
+  const p = republish(b);
+  assert.equal(p.playerVideoId, B);
+  assert.equal(p.title, 'Microformat B');
+});
+
+test('bridge: no readable player response publishes no title rather than a guess', { timeout: 15000 }, (t) => {
+  const b = loadPageBridge({ t, url: `https://www.youtube.com/watch?v=${B}` });
+  b.window.ytInitialData = watchData(B, B_TOP);
+  const p = republish(b);
+  assert.equal(p.playerVideoId, null);
+  assert.equal(p.title, null);
 });

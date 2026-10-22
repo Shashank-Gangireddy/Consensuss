@@ -139,13 +139,20 @@
       const microformat = playerResponse?.microformat?.playerMicroformatRenderer || null;
       const videoDetails = playerResponse?.videoDetails || null;
       const category = microformat?.category || null;
+      // The title travels with the player response, so it is owned by
+      // playerVideoId just like category/keywords. content.js uses THIS
+      // title, never the page's <h1>: the <h1> lags SPA navigation and
+      // carries no video id, which is how a previous video's title used to
+      // end up attached to a new video's analysis.
+      const title = (safe(() => videoDetails && videoDetails.title)
+        || safe(() => microformat && microformat.title && microformat.title.simpleText)) || null;
       const keywords = Array.isArray(videoDetails?.keywords) ? videoDetails.keywords : [];
       const description = microformat?.description?.simpleText || '';
 
       if (!apiKey || !context) {
         error = 'ytcfg not ready (apiKey/context missing)';
       } else {
-        payload = { apiKey, context, clientVersion, videoId, playerVideoId, initialData, category, keywords, description };
+        payload = { apiKey, context, clientVersion, videoId, playerVideoId, initialData, title, category, keywords, description };
       }
     } catch (e) {
       error = String((e && e.message) || e);

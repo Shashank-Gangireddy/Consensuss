@@ -68,10 +68,6 @@
   }
 
   let state = freshState();
-  // Persists across freshState() resets (unlike state.title) so a newly
-  // detected video's first title read can be checked against what was
-  // showing before — see getTitle()'s staleness problem noted below.
-  let lastConfirmedTitle = '';
 
   // ---------------------------------------------------------------------
   // Race-condition guard — the actual bug behind "video 1's comments got
@@ -157,7 +153,8 @@
   function freshState() {
     return {
       videoId: getVideoId(),
-      title: '',
+      title: '',          // ONLY ever a title the page bridge bound to a video id
+      titleVideoId: null, // which video `title` belongs to; null = unbound
       url: location.href,
       comments: [],
       progressCount: 0, // live "comments read so far" count shown on the badge while scraping
@@ -195,26 +192,6 @@
 
   function isWatchPage() {
     return location.pathname === '/watch' && !!getVideoId();
-  }
-
-  function getTitle() {
-    const selectors = [
-      'h1.ytd-watch-metadata yt-formatted-string',
-      'ytd-watch-metadata h1 yt-formatted-string',
-      'ytd-watch-metadata h1',
-      '#title h1',
-      'h1.title'
-    ];
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (el && el.textContent.trim()) return el.textContent.trim();
-    }
-    const fallback = document.title.replace(/ - YouTube$/, '').trim();
-    // "YouTube" (with no " - <title>" suffix) means the tab title hasn't
-    // updated yet — not a real video title. Treat it as "still unknown"
-    // rather than a truthy-but-wrong value that would stop retries.
-    if (!fallback || fallback === 'YouTube') return '';
-    return fallback;
   }
 
   function findTitleAnchor() {
@@ -860,6 +837,9 @@
     state.error = null;
     updateBadge();
     try {
+      // A title that isn't bound to this video must never reach the LLM or
+      // the history entry — wait for the bridge, then give up loudly.
+      await ensureBoundTitle(gen);
       const resp = await chrome.runtime.sendMessage({
         type: 'ANALYZE_CLAIM',
         payload: {
@@ -1069,39 +1049,95 @@
   //      we last rendered — this is the ultimate fallback and guarantees we
   //      can never get permanently stuck on a stale video, regardless of
   //      which YouTube build/event quirk is in play.
-  // Title confirmation: on a fresh SPA video swap YouTube updates the URL
-  // before the title DOM/tab title, so the first getTitle() read can still
-  // be the PREVIOUS video's title (non-empty, so a plain "!state.title"
-  // check would accept it). Each candidate is compared to lastConfirmedTitle
-  // and only accepted once it differs — or on the last attempt, whatever is
-  // there. One chain per stateGeneration: checkForNavigation() runs on every
-  // 1s poll and every YouTube navigate event, and must not stack chains.
+  // ---------------------------------------------------------------------
+  // Title ownership.
+  //
+  // The DOM is not a sound source for the title: YouTube updates the URL
+  // before the <h1>/tab title, and nothing in the title DOM says which
+  // video that text belongs to. The previous heuristic here (accept a
+  // candidate once it differs from the last confirmed title, and on the
+  // final retry accept whatever is showing) therefore leaked the previous
+  // video's title into the next video's analysis — it was sent to the LLM
+  // and written to history alongside the new video's comments. Two ways in:
+  // the final-attempt accept latched a stale title permanently, and a title
+  // the user passed through without confirming (A -> B -> C) differed from
+  // the last confirmed one, so it was accepted outright.
+  //
+  // So the title now comes from the page bridge, bound to a video id the
+  // same way the comment tokens and category/keywords are: it is read out
+  // of YouTube's player response and published with that response's own
+  // playerVideoId. We store it only together with the video it belongs to
+  // (state.titleVideoId), and runAnalysis() refuses to analyze an
+  // unbindable title rather than guessing (see ensureBoundTitle()).
+  // ---------------------------------------------------------------------
+  function bridgeTitleFor(expectedVideoId) {
+    if (!expectedVideoId) return null;
+    const ctx = readContextFromDom();
+    const payload = ctx && ctx.payload;
+    if (!payload || payload.playerVideoId !== expectedVideoId) return null;
+    const title = typeof payload.title === 'string' ? payload.title.trim() : '';
+    return title || null;
+  }
+
+  // True once state.title holds a title the bridge attributed to the video
+  // this generation is about.
+  function tryBindTitle(gen) {
+    if (gen !== stateGeneration) return false;
+    const expected = state.videoId;
+    if (!expected) return false;
+    if (state.titleVideoId === expected && state.title) return true;
+    const title = bridgeTitleFor(expected);
+    if (!title) return false;
+    state.title = title;
+    state.titleVideoId = expected;
+    titleConfirmedGen = gen;
+    updateBadge();
+    return true;
+  }
+
+  function titleIsBound() {
+    return !!(state.title && state.titleVideoId && state.titleVideoId === state.videoId);
+  }
+
+  // Opportunistic binding so the popup can show the title before anyone
+  // asks for an analysis. One chain per stateGeneration:
+  // checkForNavigation() runs on every 1s poll and every YouTube navigate
+  // event, and must not stack chains.
   const TITLE_RETRY_DELAYS = [0, 200, 400, 700, 1100, 1600, 2300, 3200];
   let titleRetryGen = -1;     // generation whose chain has been scheduled
-  let titleConfirmedGen = -1; // generation whose title has been confirmed
+  let titleConfirmedGen = -1; // generation whose title has been bound
   function scheduleTitleConfirmation(gen) {
     if (titleRetryGen === gen) return;
     titleRetryGen = gen;
     TITLE_RETRY_DELAYS.forEach((delay, i) => {
       setTimeout(() => {
         if (gen !== stateGeneration) return; // navigated meanwhile; abandon this chain
-        if (titleConfirmedGen === gen) return; // already confirmed by an earlier attempt
-        const isLast = i === TITLE_RETRY_DELAYS.length - 1;
-        const candidate = getTitle();
-        if (!candidate) {
-          // No title at all by the final attempt: allow the next poll to
-          // re-arm one more chain rather than leaving the title blank.
-          if (isLast) titleRetryGen = -1;
-          return;
-        }
-        if (candidate !== lastConfirmedTitle || isLast) {
-          state.title = candidate;
-          lastConfirmedTitle = candidate;
-          titleConfirmedGen = gen;
-          updateBadge();
-        }
+        if (titleConfirmedGen === gen) return; // already bound by an earlier attempt
+        requestFreshPublish(); // the bridge owns the title — nudge it
+        if (tryBindTitle(gen)) return;
+        // Nothing bound by the final attempt: let the next navigation poll
+        // arm one more chain (the bridge may publish seconds later).
+        // Never fall back to the DOM title — see the note above.
+        if (i === TITLE_RETRY_DELAYS.length - 1) titleRetryGen = -1;
       }, delay);
     });
+  }
+
+  // Bounded wait used before an analysis is sent: nudge the bridge and
+  // re-check for ~4s (the same budget getYtContext() uses for the comment
+  // tokens). Failing here is deliberate — an analysis with the wrong
+  // title is worse than no analysis, and the error tells the user what to
+  // do about it.
+  const TITLE_BIND_DELAYS = [0, 50, 100, 200, 300, 450, 600, 800, 1000, 1200];
+  async function ensureBoundTitle(gen) {
+    assertFresh(gen);
+    for (let i = 0; i < TITLE_BIND_DELAYS.length; i++) {
+      requestFreshPublish();
+      if (TITLE_BIND_DELAYS[i]) await sleep(TITLE_BIND_DELAYS[i]);
+      assertFresh(gen);
+      if (tryBindTitle(gen)) return;
+    }
+    throw new Error("Could not confirm this video's title from YouTube's page data — reload the page and try again.");
   }
 
   function checkForNavigation() {

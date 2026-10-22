@@ -40,6 +40,10 @@ after(async () => {
 
 const ROOT = path.join(__dirname, '..', '..');
 
+// Stand-in for YouTube's INNERTUBE_API_KEY. Built from parts so no
+// secret-shaped literal lives in the repo.
+const FAKE_INNERTUBE_KEY = ['fake', 'innertube', 'key'].join('-');
+
 // A syntactically valid 11-char YouTube-shaped video id generator so tests
 // can mint as many distinct ids as they need without colliding.
 function vid(label) {
@@ -229,19 +233,30 @@ async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Ti
     //
     // videoId / playerVideoId mirror what the bridge publishes: the video
     // the initialData (comment tokens) belongs to, and the video the
-    // player response (category/keywords) belongs to. Both default to the
-    // video currently in the URL, i.e. a bridge that is up to date.
+    // player response (category/keywords/title) belongs to. Both default
+    // to the video currently in the URL, i.e. a bridge that is up to date.
     // Pass a different id to simulate a stale publish after SPA nav.
-    seedYtContext({ topToken, newestToken, category = null, keywords = [], videoId, playerVideoId } = {}) {
+    //
+    // `title` is the authoritative title the bridge reads out of the
+    // player response (videoDetails.title) — it is the ONLY title
+    // content.js will send for analysis, and it is owned by
+    // playerVideoId. Defaults to whatever the title DOM currently shows,
+    // i.e. a bridge in agreement with the page.
+    seedYtContext({ topToken, newestToken, category = null, keywords = [], videoId, playerVideoId, title } = {}) {
       const current = new window.URL(window.location.href).searchParams.get('v');
       if (videoId === undefined) videoId = current;
       if (playerVideoId === undefined) playerVideoId = videoId;
+      if (title === undefined) {
+        const h1 = window.document.querySelector('#title h1 yt-formatted-string');
+        title = h1 ? h1.textContent.trim() : '';
+      }
       const payload = {
         videoId,
         playerVideoId,
-        apiKey: 'fake-api-key',
+        apiKey: FAKE_INNERTUBE_KEY,
         context: {},
         initialData: makeInitialData({ topToken, newestToken }),
+        title,
         category,
         keywords,
         description: '',

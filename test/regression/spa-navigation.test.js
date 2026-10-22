@@ -35,7 +35,11 @@ test('spa-nav: a URL change announced by yt-navigate-finish resets state for the
     h.document.querySelector('#title h1 yt-formatted-string').textContent = 'Nav Three';
     h.window.history.pushState({}, '', `/watch?v=${next}`);
     h.document.dispatchEvent(new h.window.Event('yt-navigate-finish'));
-    await h.tick(20);
+    // The title is only ever taken from the page bridge, bound to a video
+    // id (see title-video-binding.test.js), so the bridge has to publish
+    // for the new video before the state can carry its title.
+    h.publishContextFor(next, { title: 'Nav Three' });
+    await h.tick(300);
     const st = (await h.sendRuntimeMessage({ type: 'GET_STATE' })).state;
     assert.equal(st.videoId, next);
     assert.equal(st.title, 'Nav Three');

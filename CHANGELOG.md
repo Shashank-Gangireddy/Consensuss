@@ -47,13 +47,25 @@ together with 3.9.1, which was never pushed on its own.
   no matching data shows up within about 4 seconds it falls back to
   scrolling the page, and that fallback skips comment threads whose link
   points at a different video.
+- Fixed the video title doing the same thing the comments did: a title
+  from a video you had just been watching could be attached to the next
+  video's analysis (a history row whose title belonged to a different
+  video). The title was read off the page's heading, which lags in-app
+  navigation and says nothing about which video it belongs to, and the
+  last retry accepted whatever was on screen. The title now comes from
+  YouTube's own player data for a named video id, the same binding the
+  comments and tags use. If it can't be confirmed within about 4 seconds
+  the analysis stops with "Could not confirm this video's title" instead
+  of sending the wrong one, and until then the popup shows no title
+  rather than the previous video's.
 - One shared single-flight lock (`runExclusive`) for the badge, popup,
   dashboard redo and scrape triggers, replacing four copied status checks.
   It is released on navigation and on errors, so a failed scrape no longer
   leaves a video stuck on "already in progress".
 - The badge observer re-attaches when YouTube swaps the title container,
   which the 3.9.1 version could not detect.
-- Title retries run once per video instead of on every 1s poll.
+- Title retries run once per video instead of on every 1s poll, and
+  re-arm if YouTube's page data hasn't named the video's title yet.
 - After the DOM-scroll comment fallback, the page jumps straight back to
   where you were. The old smooth-scroll, 2s poll and forced jump to the top
   are gone.
@@ -79,7 +91,7 @@ together with 3.9.1, which was never pushed on its own.
 - `minimum_chrome_version` set to 102 (needed for `storage.session`).
 
 **Tests**
-- Suite goes from 81 to 185 tests. Regex checks on source code in the
+- Suite goes from 81 to 194 tests. Regex checks on source code in the
   flicker, rating and security tests (HTML escaping, synthetic badge clicks,
   postMessage origin checks, sender.id check) were replaced with behaviour
   tests, and each new test was confirmed to fail without its fix. A failing

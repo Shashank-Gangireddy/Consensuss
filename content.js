@@ -645,10 +645,19 @@
   // ---------------------------------------------------------------------
 
   // Each comment thread's timestamp links to its permalink
-  // (/watch?v=<video>&lc=<comment>). Right after SPA navigation the
-  // previous video's threads can still be in the DOM; that link is a
-  // cheap, world-independent way to tell whose comment it is. Threads
-  // without such a link are kept (unknown layout) rather than dropped.
+  // (/watch?v=<video>&lc=<comment>), which is a cheap, world-independent
+  // proof of whose comment it is. Right after SPA navigation the previous
+  // video's threads can still be in the DOM, so a thread is only usable
+  // when that link names the video being scraped.
+  //
+  // A thread with no such link proves nothing, so it is NOT used: during a
+  // scroll it is usually a thread mid-render (the next pass picks it up),
+  // and the leftovers of the previous video can look exactly the same.
+  // Keeping them was the remaining way another video's comments could
+  // reach an analysis. If NOTHING on the page is attributable (a YouTube
+  // markup change rather than a timing window), the scrape gives up loudly
+  // instead of returning comments of unknown provenance — see
+  // fetchCommentsViaDomScroll().
   function threadVideoId(thread) {
     const link = thread.querySelector('a[href*="lc="]');
     if (!link) return null;
@@ -662,11 +671,11 @@
   function scrapeVisibleComments(expectedVideoId) {
     const threads = document.querySelectorAll('ytd-comment-thread-renderer');
     const out = [];
+    let attributable = 0; // threads whose owner could be read at all
     threads.forEach(thread => {
-      if (expectedVideoId) {
-        const owner = threadVideoId(thread);
-        if (owner && owner !== expectedVideoId) return;
-      }
+      const owner = threadVideoId(thread);
+      if (owner) attributable++;
+      if (expectedVideoId && owner !== expectedVideoId) return;
       const textEl = thread.querySelector('#content-text');
       const likesEl = thread.querySelector('#vote-count-middle');
       if (textEl && textEl.textContent.trim()) {
@@ -676,7 +685,7 @@
         });
       }
     });
-    return out;
+    return { comments: out, threadCount: threads.length, attributable };
   }
 
   async function fetchCommentsViaDomScroll(target, onProgress, isStale, expectedVideoId) {
@@ -684,16 +693,24 @@
     await sleep(600);
 
     let attempts = 0;
-    let comments = scrapeVisibleComments(expectedVideoId);
-    while (comments.length < target && attempts < 25) {
+    let scrape = scrapeVisibleComments(expectedVideoId);
+    while (scrape.comments.length < target && attempts < 25) {
       if (isStale && isStale()) throw new StaleAbortError();
       window.scrollBy({ top: 1200, behavior: 'instant' });
       await sleep(500);
-      comments = scrapeVisibleComments(expectedVideoId);
+      scrape = scrapeVisibleComments(expectedVideoId);
       attempts++;
-      if (onProgress) onProgress(comments.length);
+      if (onProgress) onProgress(scrape.comments.length);
     }
-    return comments.slice(0, target);
+    // Threads are on the page but not one of them could be traced to any
+    // video: the permalink markup this check relies on is gone, so we
+    // cannot tell this video's comments from a previous one's. Say so
+    // rather than hand back an unverifiable pile. (No threads at all is a
+    // different, legitimate case: a video with no comments.)
+    if (expectedVideoId && scrape.threadCount && !scrape.attributable) {
+      throw new Error('Could not tell which video the comments on this page belong to — reload the page and try again.');
+    }
+    return scrape.comments.slice(0, target);
   }
 
   // ---------------------------------------------------------------------

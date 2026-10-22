@@ -10,15 +10,20 @@ const { loadContent, vid } = require('../helpers/load-content');
 const T30 = 'x'.repeat(30);
 
 test('dom-fallback: scroll position is restored to where the user was, once, instantly, with no polling', async (t) => {
-  const h = await loadContent({ t, videoId: vid('scr1'), title: 'Scroll Restore' });
+  const videoId = vid('scr1');
+  const h = await loadContent({ t, videoId, title: 'Scroll Restore' });
   try {
   h.seedYtContext({ topToken: T30, newestToken: T30 });
   const { window, document } = h;
 
   // Enough rendered comments that the DOM scrape loop exits immediately.
+  // Each carries its timestamp permalink, the way YouTube renders them —
+  // the scrape only uses threads it can trace to this video (see
+  // dom-thread-provenance.test.js).
   for (let i = 0; i < 25; i++) {
     const t = document.createElement('ytd-comment-thread-renderer');
-    t.innerHTML = `<span id="content-text">dom comment ${i}</span><span id="vote-count-middle">${i}</span>`;
+    t.innerHTML = `<span id="published-time-text"><a href="/watch?v=${videoId}&lc=Ugx${i}">1 day ago</a></span>`
+      + `<span id="content-text">dom comment ${i}</span><span id="vote-count-middle">${i}</span>`;
     document.body.appendChild(t);
   }
 

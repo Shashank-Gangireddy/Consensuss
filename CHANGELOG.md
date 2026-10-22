@@ -45,8 +45,12 @@ together with 3.9.1, which was never pushed on its own.
   the video id it belongs to, and the content script ignores data for any
   other video. That covers the comment tokens and the category/tags. If
   no matching data shows up within about 4 seconds it falls back to
-  scrolling the page, and that fallback skips comment threads whose link
-  points at a different video.
+  scrolling the page, and that fallback uses only comment threads whose
+  own link names the video being analyzed. A thread it cannot trace (the
+  previous video's leftovers look the same as a thread caught
+  mid-render) is skipped, and if nothing on the page can be traced at all
+  it stops with "Could not tell which video the comments on this page
+  belong to" rather than handing over an unverifiable pile.
 - Fixed the video title doing the same thing the comments did: a title
   from a video you had just been watching could be attached to the next
   video's analysis (a history row whose title belonged to a different
@@ -91,7 +95,7 @@ together with 3.9.1, which was never pushed on its own.
 - `minimum_chrome_version` set to 102 (needed for `storage.session`).
 
 **Tests**
-- Suite goes from 81 to 194 tests. Regex checks on source code in the
+- Suite goes from 81 to 198 tests. Regex checks on source code in the
   flicker, rating and security tests (HTML escaping, synthetic badge clicks,
   postMessage origin checks, sender.id check) were replaced with behaviour
   tests, and each new test was confirmed to fail without its fix. A failing

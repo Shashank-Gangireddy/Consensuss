@@ -25,13 +25,8 @@ const FORMAT_LABELS = {
 };
 const DEFAULT_FORMAT_LABEL = { support: 'Supporting comments say', contra: 'Contradicting comments say', recTitle: 'Crowd note' };
 
-// Formats where the model is actually asked to look for a crowd pick/fix/tip
-// (per the PART 2 prompt rules in background.js) — for the others,
-// top_recommendation is null BY DESIGN ("not applicable"), so we shouldn't
-// show a "no consensus found" line that implies something's missing.
-const FORMATS_WITH_RECOMMENDATION = new Set([
-  'Comparison', 'List/Roundup', 'Review', 'Bug Fix / Patch / Troubleshooting', 'Tutorial/Howto', 'Advice/Opinion'
-]);
+// Recommendation eligibility (CONSENSUS_FORMATS / hasUsableRecommendation)
+// comes from formats.js, loaded before this file in popup.html.
 
 // Reddit validation state (consensus path) lives here in popup.js, separate
 // from the content-script `state` object rendered below — every
@@ -72,7 +67,7 @@ function renderState(state) {
   // only persists for idle/in-progress/error states.
   $('analyzeBtn').classList.toggle('hidden', state.status === 'done');
 
-  if (state.status === 'scraping') setStatus(`Fetching comments… (${state.comments.length} found)`);
+  if (state.status === 'scraping') setStatus(`Fetching comments… (${state.progressCount || 0} found)`);
   else if (state.status === 'analyzing') setStatus('Asking the model to rate the claim…');
   else if (state.status === 'error') setStatus('Error: ' + state.error);
   else setStatus('');
@@ -110,19 +105,20 @@ function renderConsensusResult(state) {
     $('cacheLine').classList.add('hidden');
   }
 
-  // "Insufficient Evidence" means the numeric rating is not a meaningful
-  // score (same rationale as content.js's badge — see that file for the
-  // full explanation) — hide the "N/10" numeral entirely rather than
-  // showing a number next to "Insufficient Evidence" that looks like a
-  // real score.
-  const isInsufficient = r.verdict === 'Insufficient Evidence';
-  $('ratingHero').querySelector('.rating-num-group').classList.toggle('hidden', isInsufficient);
-  $('ratingNum').textContent = isInsufficient ? '' : `${r.rating}`;
-  const ratingState = isInsufficient ? 'state-mid' : r.rating >= 7 ? 'state-good' : r.rating >= 4 ? 'state-mid' : 'state-bad';
+  // No score: rating is null (current results) or, for old history/cache
+  // entries that stored a number, the verdict is Insufficient Evidence.
+  const noScore = r.rating == null || r.verdict === 'Insufficient Evidence';
+  $('ratingHero').querySelector('.rating-num-group').classList.toggle('hidden', noScore);
+  $('ratingNum').textContent = noScore ? '' : `${r.rating}`;
+  const ratingState = noScore ? 'state-mid' : `state-${ratingBand(r.rating)}`;
   $('ratingHero').classList.remove('state-good', 'state-mid', 'state-bad');
   $('ratingHero').classList.add(ratingState);
   $('verdict').textContent = r.verdict;
   $('summary').textContent = r.summary;
+  // Below-floor results carry a quip as the summary; state the fact plainly too.
+  const lowCount = Number.isInteger(r.low_comment_count) ? r.low_comment_count : null;
+  $('lowCommentLine').textContent = lowCount == null ? '' : `Only ${lowCount} usable comment${lowCount === 1 ? '' : 's'} — too few to judge.`;
+  $('lowCommentLine').classList.toggle('hidden', lowCount == null);
 
   if (r.contested) {
     $('contestedBadge').classList.remove('hidden');
@@ -184,12 +180,12 @@ function renderConsensusResult(state) {
   $('supportLabel').textContent = labels.support;
   $('contraLabel').textContent = labels.contra;
 
-  if (r.top_recommendation) {
+  if (hasUsableRecommendation(r)) {
     $('recommendationLabel').textContent = labels.recTitle;
     $('recommendationText').textContent = r.top_recommendation;
     $('recommendationText').classList.remove('muted-italic');
     $('recommendationBox').classList.remove('hidden');
-  } else if (FORMATS_WITH_RECOMMENDATION.has(r.video_format)) {
+  } else if (CONSENSUS_FORMATS.RECOMMENDATION_EXPECTED.has(r.video_format)) {
     // Explicitly distinguish "the model looked and found no clear
     // consensus" from a bug/empty state — otherwise the box just
     // vanishing with no explanation looks broken.
@@ -201,7 +197,14 @@ function renderConsensusResult(state) {
     $('recommendationBox').classList.add('hidden');
   }
 
-  if (r.tokenUsage) {
+  if (lowCount != null) {
+    const fetched = r.commentsFetched != null ? r.commentsFetched : '?';
+    // A below-floor redo still distills the note into guidance (one small
+    // paid call); only an untouched below-floor result is truly free.
+    $('usageLine').textContent = r.estCostUSD > 0
+      ? `${lowCount}/${fetched} comments usable · no rating call · note distilled ~$${r.estCostUSD.toFixed(5)}`
+      : `${lowCount}/${fetched} comments usable · no model call ($0)`;
+  } else if (r.tokenUsage) {
     const t = r.tokenUsage;
     const fetched = r.commentsFetched != null ? r.commentsFetched : '?';
     const analyzed = r.commentsAnalyzed != null ? r.commentsAnalyzed : '?';
@@ -223,16 +226,9 @@ function renderConsensusResult(state) {
   // than show a CTA with no real action behind it. Hide it while busy too,
   // so a rapid double click can't fire two concurrent (paid) validations.
   //
-  // Gated the SAME way the crowd-pick box above is (top_recommendation
-  // present AND video_format is one FORMATS_WITH_RECOMMENDATION actually
-  // asks the model to fill in) — not just a truthy top_recommendation
-  // check. Some video_formats (Explainer/Concept, Outcome/Result Claim,
-  // News/Commentary, etc.) are BY DESIGN never supposed to have a
-  // top_recommendation; if the model disobeys that and returns one anyway,
-  // the crowd-pick box correctly stays hidden (see above), but a bare
-  // truthy check here would still show the Reddit button with nothing
-  // legitimate backing it — exactly the "CTA with no real trigger" bug.
-  const hasRecommendation = !!r.top_recommendation && FORMATS_WITH_RECOMMENDATION.has(r.video_format);
+  // Gated by the same hasUsableRecommendation() rule as the crowd-pick box
+  // above and background.js's validateWithReddit gate (formats.js).
+  const hasRecommendation = hasUsableRecommendation(r);
   const redditBusy = redditState.status === 'validating';
 
   if (hasRecommendation) {
@@ -558,28 +554,10 @@ function fillList(blockId, listId, items) {
   });
 }
 
-function send(msg) {
-  return chrome.tabs.sendMessage(activeTabId, msg);
-}
-
-async function sendWithRecovery(msg) {
-  try {
-    return await send(msg);
-  } catch (e) {
-    if (!/Receiving end does not exist/.test(e.message || '')) throw e;
-    // Content script wasn't injected (tab predates the extension load/reload).
-    // Inject it now, give it a beat to register listeners, then retry once.
-    await chrome.scripting.executeScript({
-      target: { tabId: activeTabId },
-      files: ['content.js']
-    });
-    await chrome.scripting.insertCSS({
-      target: { tabId: activeTabId },
-      files: ['content.css']
-    });
-    await new Promise(r => setTimeout(r, 300));
-    return send(msg);
-  }
+// Talks to the tab's content script, injecting it first if the tab
+// predates the extension (see inject.js, loaded before this file).
+function sendWithRecovery(msg) {
+  return sendToContent(activeTabId, msg);
 }
 
 async function init() {

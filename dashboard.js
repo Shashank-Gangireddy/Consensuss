@@ -17,9 +17,7 @@ function fmtCost(v) {
 }
 
 function ratingClass(r) {
-  if (r >= 8) return 'rating-good';
-  if (r >= 4) return 'rating-mid';
-  return 'rating-bad';
+  return `rating-${ratingBand(r)}`; // formats.js, shared with the popup
 }
 
 // Single compact inline row (was a 5-card grid) — same numbers, quieter
@@ -89,11 +87,10 @@ function resultCell(entry) {
     const enforcement = ge
       ? ` <span class="rating-badge rating-badge-flag rating-mid" title="${escapeHtml((ge.unresolvedRules || []).map(u => u.rule).join(' | '))}">⬇ guidance (was ${ge.originalRating})</span>`
       : '';
-    // "Insufficient Evidence" means the numeric rating isn't a meaningful
-    // score — same rationale as content.js's badge and popup.js's hero.
-    // Show only the verdict text here instead of a fake-looking "N/10".
-    const isInsufficient = entry.verdict === 'Insufficient Evidence';
-    const ratingBadge = isInsufficient
+    // No "N/10" without a score: rating is null (current entries) or, for
+    // old entries that stored a number, the verdict is Insufficient Evidence.
+    const noScore = entry.rating == null || entry.verdict === 'Insufficient Evidence';
+    const ratingBadge = noScore
       ? ''
       : `<span class="rating-badge ${ratingClass(entry.rating)}">${entry.rating}/10</span> `;
     // Wrapped in a flex container so long combinations (rating + verdict +
@@ -358,19 +355,11 @@ async function findOrOpenVideoTab(videoUrl) {
   return created.id;
 }
 
-async function sendRedoWithRecovery(tabId, payload) {
-  try {
-    return await chrome.tabs.sendMessage(tabId, { type: 'REDO_WITH_NOTE', ...payload });
-  } catch (e) {
-    if (!/Receiving end does not exist/.test(e.message || '')) throw e;
-    // Content script wasn't injected yet (fresh tab, or predates a reload
-    // of this extension) — inject it, give it a beat, then retry once.
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['page-bridge.js'] });
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-    await chrome.scripting.insertCSS({ target: { tabId }, files: ['content.css'] });
-    await new Promise(r => setTimeout(r, 500));
-    return chrome.tabs.sendMessage(tabId, { type: 'REDO_WITH_NOTE', ...payload });
-  }
+// Content script wasn't injected yet (fresh tab, or predates a reload of
+// this extension) — sendToContent (inject.js) injects it the way the
+// manifest does, waits for it to answer a PING, then retries once.
+function sendRedoWithRecovery(tabId, payload) {
+  return sendToContent(tabId, { type: 'REDO_WITH_NOTE', ...payload });
 }
 
 async function redoWithNote(id, trInitial) {
@@ -408,16 +397,37 @@ async function redoWithNote(id, trInitial) {
     statusNow.textContent = 'Re-scraping comments & re-analyzing…';
     const resp = await sendRedoWithRecovery(tabId, { userNote: noteVal, redoOfId: id });
     if (!resp?.ok) throw new Error(resp?.error || 'Unknown error');
-    const learnedRule = resp.state?.result?.newGuidanceRule;
+    // runAnalysis() catches its own failures (cooldown, API error) and
+    // reports them as state.status 'error' inside an ok:true response, with
+    // state.result possibly still holding the PREVIOUS run's result. Treat
+    // that as a failure so a stale result is never reported as this redo.
+    if (resp.state?.status === 'error') throw new Error(resp.state.error || 'Unknown error');
+    const result = resp.state?.result;
+    const learnedRule = result?.newGuidanceRule;
+    // low_comment_count is set only when the comment floor skipped the
+    // rating call, so there is no new rating to point at; say why, and
+    // whether the note still became a rule (distillation runs regardless).
+    const lowCount = typeof result?.low_comment_count === 'number' ? result.low_comment_count : null;
+    let doneMsg;
+    if (lowCount != null) {
+      doneMsg = `Too few comments to re-rate this video (${lowCount} usable).`;
+      if (noteVal) {
+        doneMsg += learnedRule
+          ? ' Your note was still saved as a guidance rule.'
+          : " Your note couldn't be turned into a rule.";
+      }
+    } else {
+      doneMsg = learnedRule
+        ? 'Done — new entry logged, and a new rule was learned (see Learned Guidance above).'
+        : 'Done — new entry logged below.';
+    }
     // The new analysis logs a fresh entry, which fires onChanged and
     // re-renders — the old row for `id` still exists (redo doesn't delete
     // it), just re-query once more to report success on the right node.
     const trDone = document.querySelector(`tr[data-id="${id}"]`);
     if (trDone) {
       const statusDone = trDone.querySelector('.redo-status');
-      statusDone.textContent = learnedRule
-        ? 'Done — new entry logged, and a new rule was learned (see Learned Guidance above).'
-        : 'Done — new entry logged below.';
+      statusDone.textContent = doneMsg;
       setTimeout(() => { statusDone.textContent = ''; }, 6000);
       trDone.querySelector('.redo-btn').disabled = false;
     }
@@ -439,6 +449,9 @@ function toCSV() {
       else if (c === 'criticalFlagNote') v = h.criticalFlag ? (h.criticalFlag.note || h.criticalFlag.rule || '') : '';
       else if (c === 'guidanceEnforcementOriginalRating') v = h.guidanceEnforcement ? h.guidanceEnforcement.originalRating : '';
       else if (c === 'guidanceEnforcementRules') v = h.guidanceEnforcement ? (h.guidanceEnforcement.unresolvedRules || []).map(u => u.rule).join(' | ') : '';
+      // Insufficient Evidence means "no rating"; legacy entries may still
+      // carry a stored number from before that rule, so blank it here too.
+      else if (c === 'rating') v = (h.rating == null || h.verdict === 'Insufficient Evidence') ? '' : h.rating;
       else v = h[c];
       if (v == null) v = '';
       v = String(v).replace(/"/g, '""');
@@ -581,17 +594,14 @@ function renderGuidance() {
 }
 
 async function loadGuidance() {
-  // Read directly from storage, same as history/redditLog in init() below —
-  // do NOT round-trip through chrome.runtime.sendMessage('GET_GUIDANCE') to
-  // the background service worker. That handler was a pure passthrough to
-  // chrome.storage.local.get('learnedGuidance') with no extra logic, but on
-  // a fresh dashboard load the MV3 service worker can still be asleep;
-  // waking it via sendMessage right at page-open is racy and can reject
-  // before its listener registers, which silently fell through to
-  // guidanceRules = [] here — the panel then only ever populated once a
-  // redo woke the worker for an actual analysis and its storage write
-  // trickled in via chrome.storage.onChanged below. Reading storage
-  // directly removes that race entirely.
+  // Read directly from storage, same as history/redditLog in init() below.
+  // The old GET_GUIDANCE round-trip to the background was a pure
+  // passthrough to this same storage read. It came back empty because the
+  // background's sender filter dropped every message from a tab that
+  // wasn't youtube.com — and the dashboard is a tab — not because waking
+  // the service worker is racy (sendMessage wakes it). That filter now
+  // accepts extension pages (see senderAllows() in background.js), which is
+  // what makes the guidance toggle/edit/delete/import messages below work.
   try {
     const { learnedGuidance } = await chrome.storage.local.get('learnedGuidance');
     guidanceRules = Array.isArray(learnedGuidance) ? learnedGuidance : [];

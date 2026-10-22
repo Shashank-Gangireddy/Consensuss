@@ -4,6 +4,131 @@ All notable changes to the Consensus extension are logged here. Bump the
 version in `manifest.json` alongside every entry — the Chrome Web Store
 rejects a re-upload with an unchanged version number.
 
+## [3.9.2] - 2026-10-21
+Follow-up to 3.9.1. A review of the earlier bug fixes found several that
+patched symptoms or could still fail, so this release reworks them. Ships
+together with 3.9.1, which was never pushed on its own.
+
+**Rating logic**
+- A missing or misspelled verdict now fails the analysis instead of quietly
+  becoming "Insufficient Evidence". Same rule the 3.9.1 rating fix applied.
+- Ratings must be a number from 1 to 10. Values like "0x7", 0 or 15 are
+  rejected instead of being clamped into something that looks real.
+- "Insufficient Evidence" now means no rating at all (`rating: null`),
+  decided once in the background. No guidance penalty is applied to it, and
+  the badge, popup, dashboard and CSV export show no number. Old history
+  entries with a stored number are handled the same way.
+- Videos with fewer than 6 usable comments no longer cost an API call. They
+  get a rotating message instead ("Gang, atp just watch it through lmfao"
+  and nine others) plus a line saying how many comments were usable. A
+  redo with a note on one of these videos still turns the note into a
+  guidance rule.
+- The dashboard's redo status now says when a video had too few comments to
+  re-rate, with the usable count, and whether the note was still saved as a
+  guidance rule. A redo that failed inside the analysis (for example the
+  cooldown) now shows as "Failed" instead of "Done".
+
+**Recommendations and Reddit**
+- New `formats.js` holds the per-format recommendation rules, shared by the
+  background and the popup instead of two hand-synced copies that had
+  already drifted. News/Commentary, Entertainment/Vlog and Other videos can
+  now use "Check against Reddit" when they have a recommendation, matching
+  what the prompt asks the model for. A test checks the rules against the
+  prompt text.
+- Reddit validation reads the analysis cached for that video and ignores the
+  copy sent in the message.
+
+**Content script**
+- Fixed analyzing a video after in-app navigation using the previous
+  video's comments (identical counts for two different videos). The page
+  bridge now reads YouTube's live page data, tags what it publishes with
+  the video id it belongs to, and the content script ignores data for any
+  other video. That covers the comment tokens and the category/tags. If
+  no matching data shows up within about 4 seconds it falls back to
+  scrolling the page, and that fallback uses only comment threads whose
+  own link names the video being analyzed. A thread it cannot trace (the
+  previous video's leftovers look the same as a thread caught
+  mid-render) is skipped, and if nothing on the page can be traced at all
+  it stops with "Could not tell which video the comments on this page
+  belong to" rather than handing over an unverifiable pile.
+- Fixed the video title doing the same thing the comments did: a title
+  from a video you had just been watching could be attached to the next
+  video's analysis (a history row whose title belonged to a different
+  video). The title was read off the page's heading, which lags in-app
+  navigation and says nothing about which video it belongs to, and the
+  last retry accepted whatever was on screen. The title now comes from
+  YouTube's own player data for a named video id, the same binding the
+  comments and tags use. If it can't be confirmed within about 4 seconds
+  the analysis stops with "Could not confirm this video's title" instead
+  of sending the wrong one, and until then the popup shows no title
+  rather than the previous video's.
+- One shared single-flight lock (`runExclusive`) for the badge, popup,
+  dashboard redo and scrape triggers, replacing four copied status checks.
+  It is released on navigation and on errors, so a failed scrape no longer
+  leaves a video stuck on "already in progress".
+- The badge observer re-attaches when YouTube swaps the title container,
+  which the 3.9.1 version could not detect.
+- Title retries run once per video instead of on every 1s poll, and
+  re-arm if YouTube's page data hasn't named the video's title yet.
+- After the DOM-scroll comment fallback, the page jumps straight back to
+  where you were. The old smooth-scroll, 2s poll and forced jump to the top
+  are gone.
+- Removed a `history.pushState` hook that never ran (it lived in the
+  isolated world).
+- The video's category, tags and description are now bound to the video
+  the same way the title is, and taken together with it. Before, they were
+  read once when the comments started loading and quietly left empty if
+  YouTube's player data was still the previous video's at that instant,
+  which could send the analysis down the wrong path.
+- The link saved with each analysis now always points at the analyzed
+  video. It used to be the address bar at send time, which can already
+  show the next video.
+- Fixed the content script starting up without a video id (a constant was
+  used before it was defined, and the error was swallowed).
+- Opening the popup or redoing from the dashboard on a YouTube tab that was
+  open before the extension was installed or reloaded works again. Both now
+  load the page bridge the same way the manifest does (the popup didn't load
+  it at all, the dashboard loaded it where it can't read YouTube's data),
+  plus both stylesheets, and wait for the content script to answer instead
+  of sleeping a fixed time. Before, every analysis on such a tab failed
+  with "Could not confirm this video's title".
+
+**Popup and dashboard**
+- The popup's "Fetching comments… (N found)" counts up again; it always
+  said 0.
+- The popup colours a 7/10 as middling, like the badge and dashboard
+  already did. All three use the same rating bands (8 and up is good).
+- Learned guidance can be toggled, edited, deleted and imported from the
+  dashboard again. The background was dropping every message from the
+  dashboard tab because it wasn't a YouTube page. Extension pages are now
+  accepted, and YouTube pages may only send the two messages the content
+  script actually uses.
+
+**Security and limits**
+- Untrusted text going into prompts (comments, Reddit threads, titles,
+  notes) has `<` and `>` replaced, so a comment can't close the
+  "untrusted" block early. Reddit evidence is now wrapped as untrusted too.
+- Rate limits are checked and recorded in one serialized step, only before
+  real paid calls, and stored in `chrome.storage.session` so a service
+  worker restart no longer resets them. Requests without a valid video ID
+  are rejected.
+- Anthropic's required output limit is now a named constant (4096). OpenAI
+  and Gemini stay uncapped on purpose: their limits count reasoning or
+  thinking tokens, and a cap broke thinking models during review.
+- OpenAI reasoning models (o1, o3, o4-mini, gpt-5 and similar) work again.
+  They only accept the default temperature, so it is no longer sent for
+  those model IDs. If another model rejects the temperature with a 400
+  that names `temperature` as the bad parameter, the request is retried
+  once without it. Other errors are not retried.
+- `minimum_chrome_version` set to 102 (needed for `storage.session`).
+
+**Tests**
+- Suite goes from 81 to 214 tests. Regex checks on source code in the
+  flicker, rating and security tests (HTML escaping, synthetic badge clicks,
+  postMessage origin checks, sender.id check) were replaced with behaviour
+  tests, and each new test was confirmed to fail without its fix. A failing
+  content-script test no longer hangs `npm test`.
+
 ## [3.9.1] - 2026-09-15
 - **Fixed cross-video race condition**: comments/results from one video
   could leak into another when an async scrape or analysis was still in

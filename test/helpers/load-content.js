@@ -22,9 +22,27 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { after } = require('node:test');
 const { JSDOM } = require('jsdom');
 
+// Every harness that hasn't been closed yet. content.js starts a real 1s
+// navigation poll and a MutationObserver per window; a test that throws
+// before its own cleanup would leave them running and `node --test` would
+// never exit. Two layers make cleanup independent of test success:
+//   1. loadContent({ t }) registers t.after(close) on the test itself, so
+//      the window is torn down when that test ends, pass or fail;
+//   2. a file-level after() hook closes anything still open as a backstop
+//      (e.g. a test that forgot to pass `t`).
+const openHarnesses = new Set();
+after(async () => {
+  await Promise.all([...openHarnesses].map((h) => h.close()));
+});
+
 const ROOT = path.join(__dirname, '..', '..');
+
+// Stand-in for YouTube's INNERTUBE_API_KEY. Built from parts so no
+// secret-shaped literal lives in the repo.
+const FAKE_INNERTUBE_KEY = ['fake', 'innertube', 'key'].join('-');
 
 // A syntactically valid 11-char YouTube-shaped video id generator so tests
 // can mint as many distinct ids as they need without colliding.
@@ -92,9 +110,16 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function loadContent({ videoId = vid('init'), title = 'Initial Video Title' } = {}) {
+// Pass the node:test context as `t` so the harness closes itself when the
+// test ends, even if an assertion throws first.
+async function loadContent({ t, videoId = vid('init'), title = 'Initial Video Title', beforeLoad } = {}) {
+  // Mirrors YouTube's nesting: the badge observer scopes to the title
+  // anchor's parent (#above-the-fold), not document.body, so tests can
+  // exercise that container being swapped out wholesale.
   const html = `<!doctype html><html><body>
-    <div id="title"><h1><yt-formatted-string>${title}</yt-formatted-string></h1></div>
+    <ytd-watch-metadata><div id="above-the-fold">
+      <div id="title"><h1><yt-formatted-string>${title}</yt-formatted-string></h1></div>
+    </div></ytd-watch-metadata>
   </body></html>`;
   const dom = new JSDOM(html, {
     url: `https://www.youtube.com/watch?v=${videoId}`,
@@ -128,6 +153,22 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
     return d.promise;
   };
 
+  // ---- badge click capture ----
+  // onBadgeClick ignores untrusted (script-dispatched) events, and jsdom
+  // always marks dispatchEvent() events untrusted. Capture the handler
+  // content.js attaches to the badge so tests can invoke it with a
+  // trusted-shaped event, the way a real user click would arrive.
+  let badgeClickHandler = null;
+  const origAdd = window.EventTarget.prototype.addEventListener;
+  window.EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (type === 'click' && this && this.id === 'ycr-badge') badgeClickHandler = fn;
+    return origAdd.call(this, type, fn, opts);
+  };
+
+  // Optional hook to shape the page before content.js runs (e.g. leave a
+  // badge behind from an earlier, now-orphaned injection).
+  if (typeof beforeLoad === 'function') beforeLoad(window);
+
   const scriptSrc = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
   window.eval(scriptSrc);
   // content.js's IIFE runs synchronously through checkForNavigation()'s
@@ -136,7 +177,8 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
   // entry) a tick to settle before tests start asserting.
   await new Promise((r) => setTimeout(r, 10));
 
-  return {
+  let closed = null;
+  const harness = {
     dom,
     window,
     document: window.document,
@@ -154,6 +196,12 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
         if (!listener) throw new Error('content.js has not registered an onMessage listener yet');
         listener(msg, sender, resolve);
       });
+    },
+    // Simulates a genuine user click on the on-page badge. Returns the
+    // handler's promise (onBadgeClick is async).
+    trustedBadgeClick() {
+      if (!badgeClickHandler) throw new Error('badge click handler not captured');
+      return badgeClickHandler({ isTrusted: true });
     },
     // Resolves the next pending sendMessage of a given type (FIFO within
     // that type) with `value`. Throws if none is queued — surfaces test
@@ -186,16 +234,43 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
     },
     // Seeds the DOM attribute page-bridge.js would normally publish, so
     // getYtContext() resolves immediately without any postMessage RPC.
-    seedYtContext({ topToken, newestToken, category = null, keywords = [] } = {}) {
+    //
+    // videoId / playerVideoId mirror what the bridge publishes: the video
+    // the initialData (comment tokens) belongs to, and the video the
+    // player response (category/keywords/title) belongs to. Both default
+    // to the video currently in the URL, i.e. a bridge that is up to date.
+    // Pass a different id to simulate a stale publish after SPA nav.
+    //
+    // `title` is the authoritative title the bridge reads out of the
+    // player response (videoDetails.title) — it is the ONLY title
+    // content.js will send for analysis, and it is owned by
+    // playerVideoId. Defaults to whatever the title DOM currently shows,
+    // i.e. a bridge in agreement with the page.
+    seedYtContext({ topToken, newestToken, category = null, keywords = [], videoId, playerVideoId, title } = {}) {
+      const current = new window.URL(window.location.href).searchParams.get('v');
+      if (videoId === undefined) videoId = current;
+      if (playerVideoId === undefined) playerVideoId = videoId;
+      if (title === undefined) {
+        const h1 = window.document.querySelector('#title h1 yt-formatted-string');
+        title = h1 ? h1.textContent.trim() : '';
+      }
       const payload = {
-        apiKey: 'fake-api-key',
+        videoId,
+        playerVideoId,
+        apiKey: FAKE_INNERTUBE_KEY,
         context: {},
         initialData: makeInitialData({ topToken, newestToken }),
+        title,
         category,
         keywords,
         description: '',
       };
       window.document.documentElement.dataset.ycrContext = JSON.stringify({ payload });
+    },
+    // Publishes a context that belongs to `videoId` (tokens, category and
+    // keywords all bound to that video), regardless of the current URL.
+    publishContextFor(videoId, opts = {}) {
+      harness.seedYtContext({ ...opts, videoId, playerVideoId: opts.playerVideoId === undefined ? videoId : opts.playerVideoId });
     },
     navigateTo(newVideoId, newTitle) {
       // Update the title DOM BEFORE navigating (mirrors YouTube's own
@@ -208,41 +283,58 @@ async function loadContent({ videoId = vid('init'), title = 'Initial Video Title
         if (h1) h1.textContent = newTitle;
       }
       window.history.pushState({}, '', `/watch?v=${newVideoId}`);
+      // YouTube announces SPA transitions with yt-navigate-finish; that (and
+      // the 1s poll) is how content.js learns about them — it runs in the
+      // isolated world and cannot observe the page's pushState calls.
+      window.document.dispatchEvent(new window.Event('yt-navigate-finish'));
     },
     async tick(ms = 5) {
       await new Promise((r) => setTimeout(r, ms));
     },
-    // Tears down the jsdom window. MUST be called at the end of every test
-    // that uses this helper: content.js registers a real setInterval
+    // Tears down the jsdom window. Idempotent. Runs automatically at the
+    // end of the test when loadContent() got `t` (and at file end as a
+    // backstop); explicit calls are still fine. content.js registers a real setInterval
     // (the 1s navigation poll) and a MutationObserver against this
     // window's document — left running, they keep the process's event
     // loop alive indefinitely and `node --test` never exits.
-    async close() {
-      // Let any already-queued MutationObserver microtask callbacks AND
-      // the requestAnimationFrame-debounced badge re-check content.js
-      // schedules from them (see content.js's badge re-mount observer)
-      // deliver BEFORE tearing down — closing while either is still
-      // pending makes it fire against a half-torn-down window (jsdom
-      // nulls internal state on close()), which throws a benign but
-      // noisy "Cannot read properties of null" from content.js's own
-      // isWatchPage()/location read inside that stale callback, and
-      // node:test's uncaughtException detection flags it as if it were a
-      // real test failure even though it starts and completes entirely
-      // after the test's own assertions already passed. jsdom's rAF
-      // shim runs on a ~16ms internal timer, so a couple of animation
-      // frames' worth of margin is enough to guarantee it has already
-      // fired.
-      await new Promise((r) => setTimeout(r, 50));
-      try {
-        window.close();
-      } catch {
-        // ignore — see above; window.close() itself can also legitimately
-        // race a final in-flight microtask despite the flush above.
+    close() {
+      if (!closed) {
+        openHarnesses.delete(harness);
+        closed = closeWindow();
       }
+      return closed;
     },
     vid,
     makeCommentsPage,
   };
+
+  async function closeWindow() {
+    // Let any already-queued MutationObserver microtask callbacks AND
+    // the requestAnimationFrame-debounced badge re-check content.js
+    // schedules from them (see content.js's badge re-mount observer)
+    // deliver BEFORE tearing down — closing while either is still
+    // pending makes it fire against a half-torn-down window (jsdom
+    // nulls internal state on close()), which throws a benign but
+    // noisy "Cannot read properties of null" from content.js's own
+    // isWatchPage()/location read inside that stale callback, and
+    // node:test's uncaughtException detection flags it as if it were a
+    // real test failure even though it starts and completes entirely
+    // after the test's own assertions already passed. jsdom's rAF
+    // shim runs on a ~16ms internal timer, so a couple of animation
+    // frames' worth of margin is enough to guarantee it has already
+    // fired.
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      window.close();
+    } catch {
+      // ignore — see above; window.close() itself can also legitimately
+      // race a final in-flight microtask despite the flush above.
+    }
+  }
+
+  openHarnesses.add(harness);
+  if (t && typeof t.after === 'function') t.after(() => harness.close());
+  return harness;
 }
 
 module.exports = { loadContent, vid, makeInitialData, makeCommentsPage };

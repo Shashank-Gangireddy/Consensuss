@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Consensus",
-  "version": "3.9.1",
+  "version": "3.9.2",
+  "minimum_chrome_version": "102",
   "description": "Rates whether a YouTube video title's claimed outcome holds up, based on viewer comments.",
   "permissions": ["storage", "scripting", "tabs"],
   "host_permissions": [

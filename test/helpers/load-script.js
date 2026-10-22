@@ -44,6 +44,16 @@ function loadScript(relativePath, extraGlobals = {}) {
     AbortController,
     ...extraGlobals,
   };
+  // Service-worker importScripts(): evaluate each named repo file into the
+  // SAME vm context, synchronously and in order, like Chrome does.
+  if (!('importScripts' in context)) {
+    context.importScripts = (...files) => {
+      for (const f of files) {
+        const p = path.join(__dirname, '..', '..', f);
+        new vm.Script(fs.readFileSync(p, 'utf8'), { filename: p }).runInContext(context);
+      }
+    };
+  }
   vm.createContext(context);
   const script = new vm.Script(code, { filename: filePath });
   script.runInContext(context);

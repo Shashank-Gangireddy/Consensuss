@@ -594,17 +594,14 @@ function renderGuidance() {
 }
 
 async function loadGuidance() {
-  // Read directly from storage, same as history/redditLog in init() below —
-  // do NOT round-trip through chrome.runtime.sendMessage('GET_GUIDANCE') to
-  // the background service worker. That handler was a pure passthrough to
-  // chrome.storage.local.get('learnedGuidance') with no extra logic, but on
-  // a fresh dashboard load the MV3 service worker can still be asleep;
-  // waking it via sendMessage right at page-open is racy and can reject
-  // before its listener registers, which silently fell through to
-  // guidanceRules = [] here — the panel then only ever populated once a
-  // redo woke the worker for an actual analysis and its storage write
-  // trickled in via chrome.storage.onChanged below. Reading storage
-  // directly removes that race entirely.
+  // Read directly from storage, same as history/redditLog in init() below.
+  // The old GET_GUIDANCE round-trip to the background was a pure
+  // passthrough to this same storage read. It came back empty because the
+  // background's sender filter dropped every message from a tab that
+  // wasn't youtube.com — and the dashboard is a tab — not because waking
+  // the service worker is racy (sendMessage wakes it). That filter now
+  // accepts extension pages (see senderAllows() in background.js), which is
+  // what makes the guidance toggle/edit/delete/import messages below work.
   try {
     const { learnedGuidance } = await chrome.storage.local.get('learnedGuidance');
     guidanceRules = Array.isArray(learnedGuidance) ? learnedGuidance : [];

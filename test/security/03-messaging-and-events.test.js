@@ -230,3 +230,83 @@ test('content-script-sender-verification: content.js onMessage ignores a foreign
   assert.equal(own.ok, true, 'a message from this extension must be handled');
   assert.notEqual(own.state.status, 'scraping', 'the foreign ANALYZE must not have changed state');
 });
+
+// ---- B1: extension-page senders vs YouTube content-script senders ----
+// The dashboard runs in a TAB (chrome-extension://<id>/dashboard.html), so
+// its messages carry sender.tab. The old filter dropped every tab sender
+// whose url wasn't youtube.com, which silently swallowed the dashboard's
+// guidance import/toggle/edit/delete. Extension pages may send anything;
+// a youtube.com content script only the message types content.js sends.
+
+const EXT_ID = 'realextensionid00000000000000000';
+
+function sendAs(bg, msg, sender, waitMs = 50) {
+  return new Promise((resolve) => {
+    let done = false;
+    bg.messageListeners[0](msg, sender, (r) => { done = true; resolve(r); });
+    setTimeout(() => { if (!done) resolve('no-response'); }, waitMs);
+  });
+}
+
+function guidanceRule(id, extra = {}) {
+  return { id, rule: 'Rule ' + id, scope: 'global', active: true, createdAt: 1, timesApplied: 0, ...extra };
+}
+
+test('sender-allowlist: the dashboard tab (extension page with sender.tab) can toggle, edit, delete and import guidance', async () => {
+  const bg = loadBackground({ extensionId: EXT_ID });
+  await bg.storageLocal.set({ learnedGuidance: [guidanceRule('g1'), guidanceRule('g2')] });
+  const dashboard = { id: EXT_ID, tab: { id: 42 }, url: bg.chrome.runtime.getURL('dashboard.html') };
+
+  assert.equal((await sendAs(bg, { type: 'SET_GUIDANCE_ACTIVE', payload: { id: 'g1', active: false } }, dashboard)).ok, true);
+  assert.equal((await sendAs(bg, { type: 'EDIT_GUIDANCE_RULE', payload: { id: 'g1', rule: 'Edited rule' } }, dashboard)).ok, true);
+  assert.equal((await sendAs(bg, { type: 'DELETE_GUIDANCE', payload: { id: 'g2' } }, dashboard)).ok, true);
+  const store = bg.storageLocal._dump().learnedGuidance;
+  assert.equal(store.length, 1);
+  assert.equal(store[0].active, false);
+  assert.equal(store[0].rule, 'Edited rule');
+
+  const imp = await sendAs(bg, { type: 'IMPORT_GUIDANCE', payload: { rules: [{ rule: 'A completely different imported guidance rule about sourcing', scope: 'global' }] } }, dashboard);
+  assert.equal(imp.ok, true, 'import from the dashboard must be processed');
+});
+
+test('sender-allowlist: the popup (extension page, no tab) is still processed', async () => {
+  const bg = loadBackground({ extensionId: EXT_ID });
+  const popup = { id: EXT_ID, url: bg.chrome.runtime.getURL('popup.html') };
+  const resp = await sendAs(bg, { type: 'GET_CACHED_REDDIT', payload: { videoId: 'abcdefghijk' } }, popup);
+  assert.equal(resp.ok, true);
+});
+
+test('sender-allowlist: a youtube.com content script may send only what content.js sends', async () => {
+  const bg = loadBackground({ extensionId: EXT_ID });
+  await bg.storageLocal.set({ settings: {}, learnedGuidance: [guidanceRule('g1')] });
+  const yt = { id: EXT_ID, tab: { id: 3 }, url: 'https://www.youtube.com/watch?v=abcdefghijk' };
+
+  // What content.js actually sends: processed.
+  const cached = await sendAs(bg, { type: 'GET_CACHED_ANALYSIS', payload: { videoId: 'abcdefghijk' } }, yt);
+  assert.equal(cached.ok, true);
+  const analyze = await sendAs(bg, { type: 'ANALYZE_CLAIM', payload: { title: 'x', videoId: 'abcdefghijk', comments: [] } }, yt);
+  assert.equal(analyze.ok, false);
+  assert.match(analyze.error, /no api key/i, 'ANALYZE_CLAIM from the page reaches the handler');
+
+  // Everything else (extension-page operations): ignored, storage untouched.
+  for (const msg of [
+    { type: 'DELETE_GUIDANCE', payload: { id: 'g1' } },
+    { type: 'SET_GUIDANCE_ACTIVE', payload: { id: 'g1', active: false } },
+    { type: 'EDIT_GUIDANCE_RULE', payload: { id: 'g1', rule: 'pwned' } },
+    { type: 'IMPORT_GUIDANCE', payload: { rules: [{ rule: 'Injected rule from a web page context', scope: 'global' }] } },
+    { type: 'VALIDATE_WITH_REDDIT', payload: { videoId: 'abcdefghijk', title: 'x' } },
+    { type: 'FIND_COMMUNITIES', payload: { title: 'x' } },
+    { type: 'GET_CACHED_REDDIT', payload: { videoId: 'abcdefghijk' } },
+  ]) {
+    assert.equal(await sendAs(bg, msg, yt), 'no-response', `${msg.type} from a youtube.com content script must be ignored`);
+  }
+  assert.deepEqual(bg.storageLocal._dump().learnedGuidance, [guidanceRule('g1')], 'guidance must be untouched');
+});
+
+test('sender-allowlist: a tab sender that is neither youtube.com nor this extension is ignored, including another extension\'s page url', async () => {
+  const bg = loadBackground({ extensionId: EXT_ID });
+  for (const url of ['https://evil.example.com/', 'chrome-extension://otherextensionid000000000000000/dashboard.html', 'https://www.youtube.com.evil.example/']) {
+    const resp = await sendAs(bg, { type: 'GET_CACHED_ANALYSIS', payload: { videoId: 'abcdefghijk' } }, { id: EXT_ID, tab: { id: 9 }, url });
+    assert.equal(resp, 'no-response', `tab sender ${url} must be ignored`);
+  }
+});

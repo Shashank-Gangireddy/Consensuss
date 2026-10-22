@@ -2535,6 +2535,28 @@ async function analyzeVibes(title, comments, meta = {}) {
   return result;
 }
 
+// Message types content.js (running on youtube.com) sends. Everything else
+// — guidance edits/imports, Reddit, cache reads for the popup — comes from
+// extension pages only, so a compromised or spoofed page context can't
+// reach it through the content script.
+const CONTENT_SCRIPT_MESSAGE_TYPES = new Set(['ANALYZE_CLAIM', 'GET_CACHED_ANALYSIS']);
+
+// Extension pages: the popup and options page (no sender.tab) and the
+// dashboard, which runs in a tab (sender.tab set, url
+// chrome-extension://<id>/dashboard.html). The old filter only allowed tab
+// senders on youtube.com and so silently dropped every dashboard message.
+function senderAllows(sender, type) {
+  const url = typeof sender.url === 'string' ? sender.url : '';
+  const isExtensionPage = url.startsWith(chrome.runtime.getURL(''));
+  if (isExtensionPage) return true;
+  if (sender.tab) {
+    return url.startsWith('https://www.youtube.com/') && CONTENT_SCRIPT_MESSAGE_TYPES.has(type);
+  }
+  // No tab and no url: an extension context Chrome didn't attach a url to.
+  // A non-extension url without a tab is not something this extension has.
+  return !url;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Defense-in-depth: this extension never registers onMessageExternal, so
   // other extensions/web pages can't reach this listener through normal
@@ -2542,10 +2564,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Insecure Message Passing guidance) rather than relying solely on that.
   // sender.id is set by Chrome itself from the sending context's own
   // extension ID and can't be spoofed by the message payload, so this is a
-  // real check, not just cosmetic. sender.url further restricts content-
-  // script senders to pages this extension actually injects into.
+  // real check, not just cosmetic. senderAllows() then decides by WHO sent
+  // it: extension pages may send anything, a youtube.com content script
+  // only the messages content.js sends.
   if (sender.id !== chrome.runtime.id) return;
-  if (sender.tab && sender.url && !sender.url.startsWith('https://www.youtube.com/')) return;
+  if (!senderAllows(sender, msg?.type)) return;
 
   // Reject any videoId that isn't a real YouTube ID shape before it's ever
   // used downstream as a cache/cooldown/storage key — closes off both the

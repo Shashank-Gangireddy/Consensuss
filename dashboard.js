@@ -17,9 +17,7 @@ function fmtCost(v) {
 }
 
 function ratingClass(r) {
-  if (r >= 8) return 'rating-good';
-  if (r >= 4) return 'rating-mid';
-  return 'rating-bad';
+  return `rating-${ratingBand(r)}`; // formats.js, shared with the popup
 }
 
 // Single compact inline row (was a 5-card grid) — same numbers, quieter

@@ -1,5 +1,5 @@
 // formats.js — single source of truth for per-format recommendation rules.
-// Loaded by background.js (importScripts) and popup.html (<script>).
+// Loaded by background.js (importScripts), popup.html and dashboard.html (<script>).
 // test/regression/format-rules-consistency.test.js keeps this in sync with
 // the PART 2 prompt in background.js's buildPrompt().
 globalThis.CONSENSUS_FORMATS = Object.freeze({
@@ -13,3 +13,9 @@ globalThis.CONSENSUS_FORMATS = Object.freeze({
 globalThis.hasUsableRecommendation = r =>
   !!r && typeof r.top_recommendation === 'string' && r.top_recommendation.trim() !== '' &&
   !globalThis.CONSENSUS_FORMATS.NO_RECOMMENDATION.has(r.video_format);
+
+// Rating colour band shared by the popup and the dashboard: 8-10 good,
+// 4-7 mid, 1-3 bad. content.js (not loaded with this file) keeps the same
+// thresholds in its ratingClass(); test/regression/popup-progress-and-bands
+// checks all three agree.
+globalThis.ratingBand = rating => (rating >= 8 ? 'good' : rating >= 4 ? 'mid' : 'bad');

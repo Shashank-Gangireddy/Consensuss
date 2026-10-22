@@ -903,6 +903,8 @@
     if (el) el.remove();
   }
 
+  // Same bands as formats.js's ratingBand() (popup/dashboard); content.js
+  // is injected without formats.js, so the thresholds live here too.
   function ratingClass(rating) {
     if (rating >= 8) return 'ycr-good';
     if (rating >= 4) return 'ycr-mid';

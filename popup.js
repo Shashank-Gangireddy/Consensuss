@@ -67,7 +67,7 @@ function renderState(state) {
   // only persists for idle/in-progress/error states.
   $('analyzeBtn').classList.toggle('hidden', state.status === 'done');
 
-  if (state.status === 'scraping') setStatus(`Fetching comments… (${state.comments.length} found)`);
+  if (state.status === 'scraping') setStatus(`Fetching comments… (${state.progressCount || 0} found)`);
   else if (state.status === 'analyzing') setStatus('Asking the model to rate the claim…');
   else if (state.status === 'error') setStatus('Error: ' + state.error);
   else setStatus('');
@@ -110,7 +110,7 @@ function renderConsensusResult(state) {
   const noScore = r.rating == null || r.verdict === 'Insufficient Evidence';
   $('ratingHero').querySelector('.rating-num-group').classList.toggle('hidden', noScore);
   $('ratingNum').textContent = noScore ? '' : `${r.rating}`;
-  const ratingState = noScore ? 'state-mid' : r.rating >= 7 ? 'state-good' : r.rating >= 4 ? 'state-mid' : 'state-bad';
+  const ratingState = noScore ? 'state-mid' : `state-${ratingBand(r.rating)}`;
   $('ratingHero').classList.remove('state-good', 'state-mid', 'state-bad');
   $('ratingHero').classList.add(ratingState);
   $('verdict').textContent = r.verdict;

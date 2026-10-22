@@ -554,28 +554,10 @@ function fillList(blockId, listId, items) {
   });
 }
 
-function send(msg) {
-  return chrome.tabs.sendMessage(activeTabId, msg);
-}
-
-async function sendWithRecovery(msg) {
-  try {
-    return await send(msg);
-  } catch (e) {
-    if (!/Receiving end does not exist/.test(e.message || '')) throw e;
-    // Content script wasn't injected (tab predates the extension load/reload).
-    // Inject it now, give it a beat to register listeners, then retry once.
-    await chrome.scripting.executeScript({
-      target: { tabId: activeTabId },
-      files: ['content.js']
-    });
-    await chrome.scripting.insertCSS({
-      target: { tabId: activeTabId },
-      files: ['content.css']
-    });
-    await new Promise(r => setTimeout(r, 300));
-    return send(msg);
-  }
+// Talks to the tab's content script, injecting it first if the tab
+// predates the extension (see inject.js, loaded before this file).
+function sendWithRecovery(msg) {
+  return sendToContent(activeTabId, msg);
 }
 
 async function init() {

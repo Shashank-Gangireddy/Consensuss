@@ -1279,6 +1279,12 @@
     // sender.id is set by Chrome from the sending context's own extension
     // ID and can't be spoofed via the message payload.
     if (sender.id !== chrome.runtime.id) return;
+    // Liveness check for popup/dashboard re-injection (inject.js): answered
+    // on any page, since it only says this script's listener is up.
+    if (msg && msg.type === 'PING') {
+      sendResponse({ ok: true });
+      return;
+    }
     if (!isWatchPage()) {
       sendResponse({ ok: false, error: 'Not a YouTube watch page' });
       return;

@@ -90,10 +90,14 @@ test('manifest-web-accessible-resources-scope: web_accessible_resources only exp
 });
 
 test('script-injection-target-allowlist: every chrome.scripting.executeScript/insertCSS call targets a fixed, bundled local file, never a remote URL or variable path', () => {
-  for (const file of ['popup.js', 'dashboard.js']) {
+  // The popup's and dashboard's re-injection now goes through the shared
+  // inject.js; every page script is still scanned.
+  let total = 0;
+  for (const file of ['popup.js', 'dashboard.js', 'inject.js']) {
     const src = readSource(file);
     const calls = [...src.matchAll(/chrome\.scripting\.(executeScript|insertCSS)\(\{[\s\S]*?\}\);?/g)].map((m) => m[0]);
-    assert.ok(calls.length > 0, `${file} should contain at least one scripting call to check`);
+    total += calls.length;
+    if (file === 'inject.js') assert.ok(calls.length > 0, `${file} should contain at least one scripting call to check`);
     for (const call of calls) {
       const filesMatch = call.match(/files:\s*\[([^\]]*)\]/);
       assert.ok(filesMatch, `scripting call in ${file} must use a static files: [...] array, not a dynamic code: string\n${call}`);
@@ -106,6 +110,7 @@ test('script-injection-target-allowlist: every chrome.scripting.executeScript/in
       }
     }
   }
+  assert.ok(total > 0, 'there should be scripting calls to check');
 });
 
 test('manifest: minimum_chrome_version is 102 (chrome.storage.session requirement)', () => {

@@ -357,19 +357,11 @@ async function findOrOpenVideoTab(videoUrl) {
   return created.id;
 }
 
-async function sendRedoWithRecovery(tabId, payload) {
-  try {
-    return await chrome.tabs.sendMessage(tabId, { type: 'REDO_WITH_NOTE', ...payload });
-  } catch (e) {
-    if (!/Receiving end does not exist/.test(e.message || '')) throw e;
-    // Content script wasn't injected yet (fresh tab, or predates a reload
-    // of this extension) — inject it, give it a beat, then retry once.
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['page-bridge.js'] });
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-    await chrome.scripting.insertCSS({ target: { tabId }, files: ['content.css'] });
-    await new Promise(r => setTimeout(r, 500));
-    return chrome.tabs.sendMessage(tabId, { type: 'REDO_WITH_NOTE', ...payload });
-  }
+// Content script wasn't injected yet (fresh tab, or predates a reload of
+// this extension) — sendToContent (inject.js) injects it the way the
+// manifest does, waits for it to answer a PING, then retries once.
+function sendRedoWithRecovery(tabId, payload) {
+  return sendToContent(tabId, { type: 'REDO_WITH_NOTE', ...payload });
 }
 
 async function redoWithNote(id, trInitial) {

@@ -753,23 +753,23 @@
     state.progressCount = 0;
     updateBadge();
 
-    // Grab page context once and reuse it for both free metadata (category/
-    // tags — no LLM cost) and the comments call. If this fails we still fall
-    // through to DOM scraping for comments; category/keywords just stay null.
+    // Grab page context once and reuse it for both free metadata (title/
+    // category/tags — no LLM cost) and the comments call. If this fails we
+    // still fall through to DOM scraping for comments.
     //
     // Everything read from the page context is bound to the video id this
     // scrape started for: comment tokens via payload.videoId (checked in
-    // getYtContext), category/keywords/description via payload.playerVideoId.
+    // getYtContext); title/category/keywords/description via
+    // payload.playerVideoId, through the same binder the title gate uses
+    // (tryBindPlayerFields). If the player response is still another
+    // video's here, those stay unbound and runAnalysis()'s bounded wait
+    // (ensureBoundTitle) picks them up together once it catches up.
     const expectedVideoId = state.videoId;
     let ctx = null;
     try {
       ctx = await getYtContext(expectedVideoId);
       assertFresh(gen);
-      if (ctx && ctx.playerVideoId === expectedVideoId) {
-        state.category = ctx.category || null;
-        state.keywords = ctx.keywords || [];
-        state.description = ctx.description || '';
-      }
+      tryBindPlayerFields(gen, ctx);
     } catch (err) {
       if (err instanceof StaleAbortError) throw err;
       assertFresh(gen); // getYtContext failing mid-navigation is expected; only warn if still relevant
@@ -1091,25 +1091,43 @@
   // (state.titleVideoId), and runAnalysis() refuses to analyze an
   // unbindable title rather than guessing (see ensureBoundTitle()).
   // ---------------------------------------------------------------------
-  function bridgeTitleFor(expectedVideoId) {
-    if (!expectedVideoId) return null;
-    const ctx = readContextFromDom();
-    const payload = ctx && ctx.payload;
-    if (!payload || payload.playerVideoId !== expectedVideoId) return null;
+  // The title, category, keywords and description all come from YouTube's
+  // player response and are published with that response's playerVideoId.
+  // They are bound together, from one publish, only when that owner is the
+  // video this generation is about — never from a mismatched owner.
+  function playerFieldsFor(payload, expectedVideoId) {
+    if (!expectedVideoId || !payload || payload.playerVideoId !== expectedVideoId) return null;
     const title = typeof payload.title === 'string' ? payload.title.trim() : '';
-    return title || null;
+    return {
+      title: title || null,
+      category: payload.category || null,
+      keywords: Array.isArray(payload.keywords) ? payload.keywords : [],
+      description: typeof payload.description === 'string' ? payload.description : ''
+    };
   }
 
-  // True once state.title holds a title the bridge attributed to the video
-  // this generation is about.
-  function tryBindTitle(gen) {
+  // Binds the player-owned fields from `payload` (default: the latest
+  // bridge publish). True once state.title holds a title the bridge
+  // attributed to the video this generation is about; category/keywords/
+  // description are bound in the same step (they have safe defaults, so
+  // a publish without a title still binds them, but the gate waits for the
+  // title).
+  function tryBindPlayerFields(gen, payload) {
     if (gen !== stateGeneration) return false;
     const expected = state.videoId;
     if (!expected) return false;
     if (state.titleVideoId === expected && state.title) return true;
-    const title = bridgeTitleFor(expected);
-    if (!title) return false;
-    state.title = title;
+    if (payload === undefined) {
+      const ctx = readContextFromDom();
+      payload = ctx && ctx.payload;
+    }
+    const fields = playerFieldsFor(payload, expected);
+    if (!fields) return false;
+    state.category = fields.category;
+    state.keywords = fields.keywords;
+    state.description = fields.description;
+    if (!fields.title) return false;
+    state.title = fields.title;
     state.titleVideoId = expected;
     titleConfirmedGen = gen;
     updateBadge();
@@ -1135,7 +1153,7 @@
         if (gen !== stateGeneration) return; // navigated meanwhile; abandon this chain
         if (titleConfirmedGen === gen) return; // already bound by an earlier attempt
         requestFreshPublish(); // the bridge owns the title — nudge it
-        if (tryBindTitle(gen)) return;
+        if (tryBindPlayerFields(gen)) return;
         // Nothing bound by the final attempt: let the next navigation poll
         // arm one more chain (the bridge may publish seconds later).
         // Never fall back to the DOM title — see the note above.
@@ -1156,7 +1174,7 @@
       requestFreshPublish();
       if (TITLE_BIND_DELAYS[i]) await sleep(TITLE_BIND_DELAYS[i]);
       assertFresh(gen);
-      if (tryBindTitle(gen)) return;
+      if (tryBindPlayerFields(gen)) return;
     }
     throw new Error("Could not confirm this video's title from YouTube's page data — reload the page and try again.");
   }

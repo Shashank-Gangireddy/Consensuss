@@ -75,6 +75,34 @@ together with 3.9.1, which was never pushed on its own.
   are gone.
 - Removed a `history.pushState` hook that never ran (it lived in the
   isolated world).
+- The video's category, tags and description are now bound to the video
+  the same way the title is, and taken together with it. Before, they were
+  read once when the comments started loading and quietly left empty if
+  YouTube's player data was still the previous video's at that instant,
+  which could send the analysis down the wrong path.
+- The link saved with each analysis now always points at the analyzed
+  video. It used to be the address bar at send time, which can already
+  show the next video.
+- Fixed the content script starting up without a video id (a constant was
+  used before it was defined, and the error was swallowed).
+- Opening the popup or redoing from the dashboard on a YouTube tab that was
+  open before the extension was installed or reloaded works again. Both now
+  load the page bridge the same way the manifest does (the popup didn't load
+  it at all, the dashboard loaded it where it can't read YouTube's data),
+  plus both stylesheets, and wait for the content script to answer instead
+  of sleeping a fixed time. Before, every analysis on such a tab failed
+  with "Could not confirm this video's title".
+
+**Popup and dashboard**
+- The popup's "Fetching comments… (N found)" counts up again; it always
+  said 0.
+- The popup colours a 7/10 as middling, like the badge and dashboard
+  already did. All three use the same rating bands (8 and up is good).
+- Learned guidance can be toggled, edited, deleted and imported from the
+  dashboard again. The background was dropping every message from the
+  dashboard tab because it wasn't a YouTube page. Extension pages are now
+  accepted, and YouTube pages may only send the two messages the content
+  script actually uses.
 
 **Security and limits**
 - Untrusted text going into prompts (comments, Reddit threads, titles,
@@ -95,7 +123,7 @@ together with 3.9.1, which was never pushed on its own.
 - `minimum_chrome_version` set to 102 (needed for `storage.session`).
 
 **Tests**
-- Suite goes from 81 to 198 tests. Regex checks on source code in the
+- Suite goes from 81 to 214 tests. Regex checks on source code in the
   flicker, rating and security tests (HTML escaping, synthetic badge clicks,
   postMessage origin checks, sender.id check) were replaced with behaviour
   tests, and each new test was confirmed to fail without its fix. A failing

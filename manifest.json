@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Consensus",
-  "version": "3.9.2",
+  "name": "Consensus - Clickbait Checker for YouTube",
+  "version": "3.9.3",
   "minimum_chrome_version": "102",
-  "description": "Rates whether a YouTube video title's claimed outcome holds up, based on viewer comments.",
+  "description": "Clickbait check for YouTube: rates whether a video's title holds up, based on what real viewers say in the comments.",
   "permissions": ["storage", "scripting", "tabs"],
   "host_permissions": [
     "https://www.youtube.com/*",

@@ -4,6 +4,12 @@ All notable changes to the Consensus extension are logged here. Bump the
 version in `manifest.json` alongside every entry — the Chrome Web Store
 rejects a re-upload with an unchanged version number.
 
+## [3.9.3] - 2026-11-30
+Listing-only update, no behavior change.
+- `manifest.json` name changed from "Consensus" to "Consensus - Clickbait
+  Checker for YouTube", and description reworded, for Chrome Web Store SEO
+  (name/summary are pulled from the package, not editable in the dashboard).
+
 ## [3.9.2] - 2026-10-21
 Follow-up to 3.9.1. A review of the earlier bug fixes found several that
 patched symptoms or could still fail, so this release reworks them. Ships

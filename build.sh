@@ -17,6 +17,8 @@ rm -f consensus-extension.zip consensus-extension-*.zip
 zip -r "$OUT" . \
   -x "design-mockup/*" \
   -x ".git/*" \
+  -x ".hermes/*" \
+  -x ".hermes" \
   -x ".gitignore" \
   -x "*.DS_Store" \
   -x "*/.DS_Store" \
